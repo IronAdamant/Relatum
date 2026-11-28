@@ -19,10 +19,7 @@ pub fn current_prog() -> String {
 }
 
 pub fn stem(argv0: &str) -> String {
-    let base = argv0
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(argv0);
+    let base = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
     let stem = base.split_once('.').map(|(head, _)| head).unwrap_or(base);
     stem.to_ascii_lowercase()
 }

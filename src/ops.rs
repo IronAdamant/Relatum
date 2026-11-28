@@ -241,16 +241,28 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
     };
     let mut plan: Vec<Planned> = Vec::new();
     for (index, item) in notes.into_iter().enumerate() {
-        let note = prepare_note(&item.kind, &item.summary, &item.body, item.author.as_deref(), item.tags)
-            .map_err(|err| at(index, err))?;
+        let note = prepare_note(
+            &item.kind,
+            &item.summary,
+            &item.body,
+            item.author.as_deref(),
+            item.tags,
+        )
+        .map_err(|err| at(index, err))?;
         let path = store::note_path(root, &item.id).map_err(|err| at(index, err))?;
         if plan.iter().any(|done| done.id == item.id) {
-            return Err(at(index, NoteError::new(format!("{} appears twice in this call", item.id))));
+            return Err(at(
+                index,
+                NoteError::new(format!("{} appears twice in this call", item.id)),
+            ));
         }
         if path.exists() {
             return Err(at(
                 index,
-                NoteError::new(format!("note already exists: {} (pick another id)", item.id)),
+                NoteError::new(format!(
+                    "note already exists: {} (pick another id)",
+                    item.id
+                )),
             ));
         }
         let old = match item.supersedes.filter(|old| !old.is_empty()) {
@@ -278,10 +290,15 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
     }
     let mut marked: Vec<(&Path, &[u8])> = Vec::new();
     for (index, item) in plan.iter().enumerate() {
-        let Some((old_id, old_path, before, after)) = &item.old else { continue };
+        let Some((old_id, old_path, before, after)) = &item.old else {
+            continue;
+        };
         if let Err(err) = meta::write_note_file(old_path, after) {
             undo(&created, &marked, &new_dirs);
-            return Err(at(index, NoteError::new(format!("could not supersede {old_id}: {err}"))));
+            return Err(at(
+                index,
+                NoteError::new(format!("could not supersede {old_id}: {err}")),
+            ));
         }
         marked.push((old_path, before));
     }
@@ -310,8 +327,13 @@ fn plan_supersede(
     if !path.is_file() {
         return Err(fail(format!("no such note: {old}")));
     }
-    if plan.iter().any(|item| item.old.as_ref().is_some_and(|(seen, ..)| seen == old)) {
-        return Err(fail(format!("{old} is superseded by another note in this call")));
+    if plan
+        .iter()
+        .any(|item| item.old.as_ref().is_some_and(|(seen, ..)| seen == old))
+    {
+        return Err(fail(format!(
+            "{old} is superseded by another note in this call"
+        )));
     }
     let before = std::fs::read(&path).map_err(|err| fail(err.to_string()))?;
     let mut note = meta::parse(&meta::read_note_text(&path).map_err(|err| fail(err.message))?);
@@ -423,17 +445,19 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
             }
         }
         let superseded_by = if status == "superseded" {
-            Some(
-                note.get_str("superseded_by")
-                    .unwrap_or("?")
-                    .to_string(),
-            )
+            Some(note.get_str("superseded_by").unwrap_or("?").to_string())
         } else {
             None
         };
         let details = query.details.then(|| Details {
-            author: note.get_str("author").filter(|a| !a.is_empty()).map(str::to_string),
-            updated: note.get_str("updated").filter(|u| !u.is_empty()).map(str::to_string),
+            author: note
+                .get_str("author")
+                .filter(|a| !a.is_empty())
+                .map(str::to_string),
+            updated: note
+                .get_str("updated")
+                .filter(|u| !u.is_empty())
+                .map(str::to_string),
             modified: clock::format_utc(entry.modified.map(clock::epoch_secs).unwrap_or(0)),
         });
         rows.push(Row {
@@ -448,7 +472,9 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
                 None
             },
             details,
-            body: query.bodies.then(|| note.body.trim_end_matches('\n').to_string()),
+            body: query
+                .bodies
+                .then(|| note.body.trim_end_matches('\n').to_string()),
             truncated: false,
         });
     }
@@ -468,7 +494,9 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
 fn cap_bodies(rows: &mut [Row]) {
     let mut left = LS_BODIES_TOTAL;
     for row in rows {
-        let Some(body) = row.body.take() else { continue };
+        let Some(body) = row.body.take() else {
+            continue;
+        };
         let len = body.chars().count();
         let room = LS_BODY_MAX.min(left);
         if room == 0 {
@@ -572,7 +600,10 @@ pub fn replaced_notes(root: &Path, live: &[&str]) -> NoteResult<Vec<Vec<Replaced
         if note.get_str("status") != Some("superseded") {
             continue;
         }
-        if let Some(next) = note.get_str("superseded_by").filter(|next| !next.is_empty()) {
+        if let Some(next) = note
+            .get_str("superseded_by")
+            .filter(|next| !next.is_empty())
+        {
             superseded.insert(entry.id.clone(), (next.to_string(), note));
         }
     }
@@ -636,7 +667,9 @@ pub fn edit_note(root: &Path, note_id: &str, author: &str, change: NoteEdit) -> 
         return Err(NoteError::new("empty author"));
     }
     if change.summary.is_none() && change.body.is_none() && change.tags.is_none() {
-        return Err(NoteError::new("nothing to change: pass summary, body, or tags"));
+        return Err(NoteError::new(
+            "nothing to change: pass summary, body, or tags",
+        ));
     }
     let path = store::note_path(root, note_id)?;
     let mut note = store::load(root, note_id)?;
@@ -675,7 +708,8 @@ pub fn edit_note(root: &Path, note_id: &str, author: &str, change: NoteEdit) -> 
     }
     let today = clock::today();
     note.set("updated", MetaVal::Str(today.clone()));
-    meta::write_note_file(&path, &meta::render(&note)).map_err(|err| NoteError::new(err.to_string()))?;
+    meta::write_note_file(&path, &meta::render(&note))
+        .map_err(|err| NoteError::new(err.to_string()))?;
     Ok(today)
 }
 
@@ -697,7 +731,8 @@ pub fn supersede_note(root: &Path, old: &str, new: &str) -> NoteResult<(String, 
     note.set("status", MetaVal::Str("superseded".into()));
     note.set("superseded_by", MetaVal::Str(new.to_string()));
     note.set("updated", MetaVal::Str(clock::today()));
-    meta::write_note_file(&path, &meta::render(&note)).map_err(|err| NoteError::new(err.to_string()))?;
+    meta::write_note_file(&path, &meta::render(&note))
+        .map_err(|err| NoteError::new(err.to_string()))?;
     Ok((old.to_string(), new.to_string()))
 }
 
@@ -733,14 +768,15 @@ pub(crate) fn tag_issues(tags: &MetaVal) -> Vec<String> {
 }
 
 pub fn format_ls(rows: &[Row]) -> String {
-    let width = rows.iter().map(|row| row.id.chars().count()).max().unwrap_or(0);
+    let width = rows
+        .iter()
+        .map(|row| row.id.chars().count())
+        .max()
+        .unwrap_or(0);
     let mut out = String::new();
     for row in rows {
         let mark = if row.status == "superseded" {
-            format!(
-                " [-> {}]",
-                row.superseded_by.as_deref().unwrap_or("?")
-            )
+            format!(" [-> {}]", row.superseded_by.as_deref().unwrap_or("?"))
         } else if row.status == "draft" {
             " [draft]".to_string()
         } else {
@@ -775,9 +811,15 @@ pub fn format_ls_bodies(rows: &[Row]) -> String {
         if index > 0 {
             out.push('\n');
         }
-        out.push_str(&format!("## {} ({}) \u{2014} {}", row.id, row.kind, row.summary));
+        out.push_str(&format!(
+            "## {} ({}) \u{2014} {}",
+            row.id, row.kind, row.summary
+        ));
         if row.status == "superseded" {
-            out.push_str(&format!(" [-> {}]", row.superseded_by.as_deref().unwrap_or("?")));
+            out.push_str(&format!(
+                " [-> {}]",
+                row.superseded_by.as_deref().unwrap_or("?")
+            ));
         } else if row.status == "draft" {
             out.push_str(" [draft]");
         }
@@ -814,10 +856,7 @@ pub fn format_more(more: usize) -> String {
 pub fn format_get(resolved: &Resolved) -> String {
     let kind = resolved.note.get_str("kind").unwrap_or("?");
     let summary = resolved.note.summary();
-    let mut out = format!(
-        "## {} ({kind}) \u{2014} {summary}\n",
-        resolved.final_id
-    );
+    let mut out = format!("## {} ({kind}) \u{2014} {summary}\n", resolved.final_id);
     if resolved.chain.len() > 1 {
         out.push_str(&format!("(superseded: {})\n", resolved.chain.join(" -> ")));
     }

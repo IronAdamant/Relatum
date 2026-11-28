@@ -38,8 +38,21 @@ fn cli(dir: &Path, args: &[&str]) -> (i32, String, String) {
 fn store(tag: &str) -> PathBuf {
     let dir = scratch(tag);
     assert_eq!(cli(&dir, &["init"]).0, 0);
-    for (id, author) in [("old/a", Some("parent")), ("w/b", Some("worker-a")), ("w/c", None)] {
-        let mut args = vec!["new", id, "--kind", "finding", "--summary", id, "--body", "b"];
+    for (id, author) in [
+        ("old/a", Some("parent")),
+        ("w/b", Some("worker-a")),
+        ("w/c", None),
+    ] {
+        let mut args = vec![
+            "new",
+            id,
+            "--kind",
+            "finding",
+            "--summary",
+            id,
+            "--body",
+            "b",
+        ];
         if let Some(author) = author {
             args.extend(["--author", author]);
         }
@@ -48,15 +61,22 @@ fn store(tag: &str) -> PathBuf {
     }
     let old = dir.join(".swarmnotes").join("old").join("a.md");
     let file = fs::OpenOptions::new().write(true).open(old).unwrap();
-    file.set_modified(UNIX_EPOCH + Duration::from_secs(978_307_200)).unwrap(); // 2001-01-01
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(978_307_200))
+        .unwrap(); // 2001-01-01
     dir
 }
 
 #[test]
 fn since_times_parse_and_format() {
     assert_eq!(clock::parse_since("1970-01-01T00:00:00Z"), Some(0));
-    assert_eq!(clock::parse_since("2001-01-01T00:00:00Z"), Some(978_307_200));
-    assert_eq!(clock::parse_since("2026-11-05T14:30:09Z"), Some(1_793_889_009));
+    assert_eq!(
+        clock::parse_since("2001-01-01T00:00:00Z"),
+        Some(978_307_200)
+    );
+    assert_eq!(
+        clock::parse_since("2026-11-05T14:30:09Z"),
+        Some(1_793_889_009)
+    );
     // Offsets, fractions, minutes-only, and a space or lowercase t.
     for same in [
         "2026-11-06T01:30:09+11:00",
@@ -116,7 +136,8 @@ fn since_date_is_local_midnight_east_of_utc() {
     let set = |id: &str, secs: u64| {
         let path = dir.join(".swarmnotes").join(format!("{id}.md"));
         let file = fs::OpenOptions::new().write(true).open(path).unwrap();
-        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
     };
     set("w/b", 1_793_890_800); // 2026-11-05T15:00:00Z = 2026-11-06 02:00 at +11
     set("w/c", 1_793_872_800); // 2026-11-05T10:00:00Z = 2026-11-05 21:00 at +11
@@ -128,7 +149,11 @@ fn since_date_is_local_midnight_east_of_utc() {
             .env("TZ", tz)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         String::from_utf8(out.stdout).unwrap()
     };
     // POSIX TZ: "AEDT-11" is eleven hours east of UTC; no tz database needed.
@@ -153,27 +178,45 @@ fn cli_limit_since_and_details() {
     assert_eq!(code, 0);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines[..2], all.lines().take(2).collect::<Vec<_>>()[..]);
-    assert_eq!(lines[2], "... 2 more (raise --limit, narrow the scope, or use --since)");
+    assert_eq!(
+        lines[2],
+        "... 2 more (raise --limit, narrow the scope, or use --since)"
+    );
     assert_eq!(cli(&dir, &["ls", "--limit", "9"]).1, all);
 
     let (code, out, _) = cli(&dir, &["ls", "--since", "2020-01-01"]);
     assert_eq!(code, 0);
-    assert!(!out.contains("old/a") && out.contains("w/b") && out.contains("_shared/report-format"), "{out}");
+    assert!(
+        !out.contains("old/a") && out.contains("w/b") && out.contains("_shared/report-format"),
+        "{out}"
+    );
     assert_eq!(cli(&dir, &["ls", "--since", "2000-01-01"]).1, all);
     assert_eq!(cli(&dir, &["ls", "--since", "2999-01-01T00:00:00Z"]).1, "");
 
     let (code, out, _) = cli(&dir, &["ls", "w", "--details"]);
     assert_eq!(code, 0);
     let lines: Vec<&str> = out.lines().collect();
-    assert!(lines[0].starts_with("w/b") && lines[0].contains("  by worker-a  at 20"), "{out}");
-    assert!(lines[1].starts_with("w/c") && !lines[1].contains(" by "), "{out}");
+    assert!(
+        lines[0].starts_with("w/b") && lines[0].contains("  by worker-a  at 20"),
+        "{out}"
+    );
+    assert!(
+        lines[1].starts_with("w/c") && !lines[1].contains(" by "),
+        "{out}"
+    );
     assert!(lines[1].ends_with('Z'), "{out}");
 
     let (code, _, err) = cli(&dir, &["ls", "--limit", "0"]);
-    assert_eq!((code, err.as_str()), (1, "relatum: limit must be at least 1\n"));
+    assert_eq!(
+        (code, err.as_str()),
+        (1, "relatum: limit must be at least 1\n")
+    );
     let (code, _, err) = cli(&dir, &["ls", "--limit", "two"]);
     assert_eq!(code, 2);
-    assert!(err.ends_with("relatum ls: error: argument --limit: invalid int value: 'two'\n"), "{err}");
+    assert!(
+        err.ends_with("relatum ls: error: argument --limit: invalid int value: 'two'\n"),
+        "{err}"
+    );
     let (code, _, err) = cli(&dir, &["ls", "--since", "last week"]);
     assert_eq!(code, 1);
     assert_eq!(
@@ -209,11 +252,25 @@ fn mcp_limit_since_and_details() {
         .unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        json::parse(line.trim_end()).unwrap().get("result").cloned().unwrap()
+        json::parse(line.trim_end())
+            .unwrap()
+            .get("result")
+            .cloned()
+            .unwrap()
     };
-    let structured = |result: &Value| result.get("structuredContent").and_then(|s| s.get("result")).cloned().unwrap();
+    let structured = |result: &Value| {
+        result
+            .get("structuredContent")
+            .and_then(|s| s.get("result"))
+            .cloned()
+            .unwrap()
+    };
     let ids = |result: &Value| -> Vec<String> {
-        structured(result).get("notes").and_then(Value::as_array).unwrap().iter()
+        structured(result)
+            .get("notes")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
             .map(|note| note.get("id").and_then(Value::as_str).unwrap().to_string())
             .collect()
     };
@@ -221,22 +278,42 @@ fn mcp_limit_since_and_details() {
     let plain = call("{}");
     assert_eq!(ids(&plain).len(), 4);
     let text = json::write_compact(&structured(&plain));
-    assert!(!text.contains("modified") && !text.contains("more"), "{text}");
+    assert!(
+        !text.contains("modified") && !text.contains("more"),
+        "{text}"
+    );
 
     let limited = call(r#"{"limit":3}"#);
     assert_eq!(ids(&limited), ids(&plain)[..3].to_vec());
-    assert_eq!(structured(&limited).get("more"), Some(&Value::Number("1".into())));
+    assert_eq!(
+        structured(&limited).get("more"),
+        Some(&Value::Number("1".into()))
+    );
 
     let recent = call(r#"{"since":"2020-01-01"}"#);
     assert!(!ids(&recent).contains(&"old/a".to_string()));
     assert_eq!(ids(&recent).len(), 3);
 
     let detailed = call(r#"{"scope":"w","details":true}"#);
-    let notes = structured(&detailed).get("notes").and_then(Value::as_array).unwrap().to_vec();
-    assert_eq!(notes[0].get("author").and_then(Value::as_str), Some("worker-a"));
-    assert_eq!(notes[0].get("updated").and_then(Value::as_str), Some(clock::today().as_str()));
+    let notes = structured(&detailed)
+        .get("notes")
+        .and_then(Value::as_array)
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        notes[0].get("author").and_then(Value::as_str),
+        Some("worker-a")
+    );
+    assert_eq!(
+        notes[0].get("updated").and_then(Value::as_str),
+        Some(clock::today().as_str())
+    );
     assert!(notes[1].get("author").is_none());
-    let modified = notes[1].get("modified").and_then(Value::as_str).unwrap().to_string();
+    let modified = notes[1]
+        .get("modified")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
     assert!(clock::parse_since(&modified).is_some(), "{modified}");
     // A modified value works as the next since.
     assert!(ids(&call(&format!(r#"{{"since":"{modified}"}}"#))).contains(&"w/c".to_string()));

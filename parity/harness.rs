@@ -20,11 +20,11 @@ mod common;
 use common::{extract_legacy, fail, mkdtemp, path_str, python, rmtree, root, write_text};
 use relatum::json::{self, Value};
 use relatum::pystr::{py_list, py_repr};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::cell::RefCell;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -136,7 +136,11 @@ impl Oracle {
     }
 
     fn request(&self, mut pairs: Vec<(&str, Value)>, cwd: &Path, env: &[(&str, String)]) -> Value {
-        let env = json::obj(env.iter().map(|(key, value)| (*key, json::s(value))).collect());
+        let env = json::obj(
+            env.iter()
+                .map(|(key, value)| (*key, json::s(value)))
+                .collect(),
+        );
         pairs.push(("cwd", json::s(&path_str(cwd))));
         pairs.push(("env", env));
         let line = format!("{}\n", json::write_compact(&json::obj(pairs)));
@@ -160,7 +164,10 @@ impl Oracle {
         let reply = self.request(
             vec![
                 ("op", json::s("cli")),
-                ("args", json::arr(args.iter().map(|arg| json::s(arg)).collect())),
+                (
+                    "args",
+                    json::arr(args.iter().map(|arg| json::s(arg)).collect()),
+                ),
                 ("stdin", json::s(stdin)),
             ],
             cwd,
@@ -168,15 +175,23 @@ impl Oracle {
         );
         let code = match reply.get("code") {
             Some(Value::Number(n)) => n.parse().unwrap_or(1),
-            _ => fail(&format!("python oracle replied {}", json::write_compact(&reply))),
+            _ => fail(&format!(
+                "python oracle replied {}",
+                json::write_compact(&reply)
+            )),
         };
-        let text = |key: &str| logical_newlines(reply.get(key).and_then(Value::as_str).unwrap_or(""));
+        let text =
+            |key: &str| logical_newlines(reply.get(key).and_then(Value::as_str).unwrap_or(""));
         (code, text("out"), text("err"))
     }
 
     /// `mcp_mod.examen_init(path)`: `{"ok": dict}` or `{"err": "ERR ..."}`.
     fn init(&self, path: &str, cwd: &Path, env: &[(&str, String)]) -> Value {
-        self.request(vec![("op", json::s("init")), ("path", json::s(path))], cwd, env)
+        self.request(
+            vec![("op", json::s("init")), ("path", json::s(path))],
+            cwd,
+            env,
+        )
     }
 }
 
@@ -200,7 +215,9 @@ fn run(mut cmd: Command, stdin: &str) -> Call {
     let writer = std::thread::spawn(move || {
         let _ = input.write_all(&data);
     });
-    let out = child.wait_with_output().unwrap_or_else(|err| fail(&err.to_string()));
+    let out = child
+        .wait_with_output()
+        .unwrap_or_else(|err| fail(&err.to_string()));
     let _ = writer.join();
     (
         out.status.code().unwrap_or(1),
@@ -209,7 +226,13 @@ fn run(mut cmd: Command, stdin: &str) -> Call {
     )
 }
 
-fn rust_call(binary: &Path, args: &[String], cwd: &Path, env: &[(&str, String)], stdin: &str) -> Call {
+fn rust_call(
+    binary: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &[(&str, String)],
+    stdin: &str,
+) -> Call {
     let mut cmd = Command::new(binary);
     cmd.args(args)
         .current_dir(cwd)
@@ -269,7 +292,9 @@ fn snap_eq(left: &Snap, right: &Snap) -> bool {
 }
 
 fn as_map(snap: &Snap) -> BTreeMap<&str, &[u8]> {
-    snap.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect()
+    snap.iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect()
 }
 
 /// Program path for a child process. A relative path is resolved from the
@@ -294,7 +319,9 @@ fn absolute_tool(arg: &str) -> PathBuf {
             })
             .unwrap_or_default();
         entries.sort();
-        let cwd = std::env::current_dir().map(|d| path_str(&d)).unwrap_or_default();
+        let cwd = std::env::current_dir()
+            .map(|d| path_str(&d))
+            .unwrap_or_default();
         fail(&format!(
             "missing tool binary {}; cwd={cwd}; entries={}",
             path_str(&path),
@@ -364,7 +391,12 @@ fn norm_pydantic_url(text: &str) -> String {
 
 fn version_segment(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
-    let digits = |from: usize| bytes[from..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let digits = |from: usize| {
+        bytes[from..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+    };
     let major = digits(0);
     if major == 0 || bytes.get(major) != Some(&b'.') {
         return None;
@@ -453,7 +485,11 @@ fn call_repr(call: &Call) -> String {
 }
 
 fn bytes_repr(data: &[u8]) -> String {
-    let quote = if data.contains(&b'\'') && !data.contains(&b'"') { b'"' } else { b'\'' };
+    let quote = if data.contains(&b'\'') && !data.contains(&b'"') {
+        b'"'
+    } else {
+        b'\''
+    };
     let mut out = String::from("b");
     out.push(quote as char);
     for &byte in data {
@@ -484,7 +520,8 @@ fn snap_repr(snap: &Snap) -> String {
 }
 
 fn opt_bytes_repr(data: Option<&&[u8]>) -> String {
-    data.map(|d| bytes_repr(d)).unwrap_or_else(|| "None".to_string())
+    data.map(|d| bytes_repr(d))
+        .unwrap_or_else(|| "None".to_string())
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -497,10 +534,38 @@ fn cli_suite(oracle: &Oracle, binary: &Path, diffs: &mut Diffs) {
             ("init", vec![], ""),
             ("ls", vec![], ""),
             ("check", vec![], ""),
-            ("new", vec!["net/retry", "--kind", "decision", "--summary", "backoff", "--body", "use jitter", "--author", "parent", "--tags", "net, retry"], ""),
+            (
+                "new",
+                vec![
+                    "net/retry",
+                    "--kind",
+                    "decision",
+                    "--summary",
+                    "backoff",
+                    "--body",
+                    "use jitter",
+                    "--author",
+                    "parent",
+                    "--tags",
+                    "net, retry",
+                ],
+                "",
+            ),
             ("get", vec!["net/retry"], ""),
             ("ls", vec!["net", "--kind", "decision", "--tag", "net"], ""),
-            ("new", vec!["net/linear", "--kind", "decision", "--summary", "old", "--body", "1s then 2s"], ""),
+            (
+                "new",
+                vec![
+                    "net/linear",
+                    "--kind",
+                    "decision",
+                    "--summary",
+                    "old",
+                    "--body",
+                    "1s then 2s",
+                ],
+                "",
+            ),
             ("supersede", vec!["net/linear", "net/retry"], ""),
             ("ls", vec![], ""),
             ("ls", vec!["--all"], ""),
@@ -510,10 +575,42 @@ fn cli_suite(oracle: &Oracle, binary: &Path, diffs: &mut Diffs) {
         vec![
             ("init", vec!["nested"], ""),
             ("init", vec!["nested"], ""),
-            ("new", vec!["Bad/ID", "--kind", "decision", "--summary", "s", "--body", "b"], ""),
-            ("new", vec!["x", "--kind", "nope", "--summary", "s", "--body", "b"], ""),
-            ("new", vec!["e", "--kind", "decision", "--summary", "s", "--body", "  \n"], ""),
-            ("new", vec!["piped", "--kind", "context", "--summary", "from stdin"], "piped body\n"),
+            (
+                "new",
+                vec![
+                    "Bad/ID",
+                    "--kind",
+                    "decision",
+                    "--summary",
+                    "s",
+                    "--body",
+                    "b",
+                ],
+                "",
+            ),
+            (
+                "new",
+                vec!["x", "--kind", "nope", "--summary", "s", "--body", "b"],
+                "",
+            ),
+            (
+                "new",
+                vec![
+                    "e",
+                    "--kind",
+                    "decision",
+                    "--summary",
+                    "s",
+                    "--body",
+                    "  \n",
+                ],
+                "",
+            ),
+            (
+                "new",
+                vec!["piped", "--kind", "context", "--summary", "from stdin"],
+                "piped body\n",
+            ),
             ("ls", vec!["missing-scope"], ""),
             ("get", vec!["missing", "piped"], ""),
             ("check", vec!["extra"], ""),
@@ -579,7 +676,10 @@ fn cli_scenario(
         let argv: Vec<String> = if *command == "--help" {
             strings(&["--help"])
         } else {
-            std::iter::once(*command).chain(args.iter().copied()).map(String::from).collect()
+            std::iter::once(*command)
+                .chain(args.iter().copied())
+                .map(String::from)
+                .collect()
         };
         let py = oracle.call(&argv, py_dir, &[], stdin);
         let mut rs = rust_call(binary, &argv, rs_dir, &[], stdin);
@@ -605,9 +705,12 @@ fn cli_scenario(
         let rs_files = files(rs_dir);
         if !snap_eq(&py_files, &rs_files) {
             let (py_map, rs_map) = (as_map(&py_files), as_map(&rs_files));
-            let keys = |map: &BTreeMap<&str, &[u8]>| py_list(&map.keys().map(|k| k.to_string()).collect::<Vec<_>>());
+            let keys = |map: &BTreeMap<&str, &[u8]>| {
+                py_list(&map.keys().map(|k| k.to_string()).collect::<Vec<_>>())
+            };
             diffs.add(&format!("{label} files"), &keys(&py_map), &keys(&rs_map));
-            let all: std::collections::BTreeSet<&str> = py_map.keys().chain(rs_map.keys()).copied().collect();
+            let all: std::collections::BTreeSet<&str> =
+                py_map.keys().chain(rs_map.keys()).copied().collect();
             for key in all {
                 if py_map.get(key) != rs_map.get(key) {
                     diffs.add(
@@ -645,8 +748,17 @@ fn extra_suite(oracle: &Oracle, binary: &Path, binary_mcp: &Path, diffs: &mut Di
         let argv = strings(&argv);
         let py = swarm_oracle.call(&argv, &py_dir, &[], "");
         let rs = rust_call(&swarm, &argv, &rs_dir, &[], "");
-        if py != rs || !snap_eq(&snapshot(&py_dir.join(".swarmnotes")), &snapshot(&rs_dir.join(".swarmnotes"))) {
-            diffs.add(&format!("swarmnotes {}", py_list(&argv)), &call_repr(&py), &call_repr(&rs));
+        if py != rs
+            || !snap_eq(
+                &snapshot(&py_dir.join(".swarmnotes")),
+                &snapshot(&rs_dir.join(".swarmnotes")),
+            )
+        {
+            diffs.add(
+                &format!("swarmnotes {}", py_list(&argv)),
+                &call_repr(&py),
+                &call_repr(&rs),
+            );
             stop = true;
             break;
         }
@@ -663,20 +775,75 @@ fn extra_suite(oracle: &Oracle, binary: &Path, binary_mcp: &Path, diffs: &mut Di
 
 /// The extra CLI steps, hand-written notes, and SWARMNOTES_DIR. Returns true
 /// when a diff ends the suite.
-fn extra_steps(oracle: &Oracle, binary: &Path, diffs: &mut Diffs, py_dir: &Path, rs_dir: &Path) -> bool {
+fn extra_steps(
+    oracle: &Oracle,
+    binary: &Path,
+    diffs: &mut Diffs,
+    py_dir: &Path,
+    rs_dir: &Path,
+) -> bool {
     let w300 = "word ".repeat(300);
     let w301 = "word ".repeat(301);
     let steps: Vec<Vec<&str>> = vec![
         vec!["init"],
-        vec!["new", "a", "--kind", "decision", "--summary", "s", "--body", "body-a"],
-        vec!["new", "b", "--kind", "decision", "--summary", "s", "--body", "body-b"],
-        vec!["new", "c", "--kind", "decision", "--summary", "s", "--body", "body-c"],
+        vec![
+            "new",
+            "a",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "body-a",
+        ],
+        vec![
+            "new",
+            "b",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "body-b",
+        ],
+        vec![
+            "new",
+            "c",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "body-c",
+        ],
         vec!["supersede", "b", "c"],
         vec!["supersede", "a", "b"],
         vec!["get", "a"],
         vec!["supersede", "c", "a"],
-        vec!["new", "edge", "--kind", "decision", "--summary", "s", "--body", &w300, "--author", "p"],
-        vec!["new", "long", "--kind", "decision", "--summary", "s", "--body", &w301, "--author", "p"],
+        vec![
+            "new",
+            "edge",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            &w300,
+            "--author",
+            "p",
+        ],
+        vec![
+            "new",
+            "long",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            &w301,
+            "--author",
+            "p",
+        ],
         vec!["check"],
         vec!["ls", "--all"],
     ];
@@ -696,7 +863,11 @@ fn extra_steps(oracle: &Oracle, binary: &Path, diffs: &mut Diffs, py_dir: &Path,
             let right = format!(
                 "({}, {})",
                 call_repr(&rs),
-                if files_differ { snap_repr(&rs_snap) } else { py_repr("") }
+                if files_differ {
+                    snap_repr(&rs_snap)
+                } else {
+                    py_repr("")
+                }
             );
             diffs.add(&format!("extra {}", py_list(&argv)), &left, &right);
             return true;
@@ -705,10 +876,14 @@ fn extra_steps(oracle: &Oracle, binary: &Path, diffs: &mut Diffs, py_dir: &Path,
     // Hand-written notes, then check.
     for folder in [py_dir, rs_dir] {
         let store = folder.join(".swarmnotes");
-        write_text(&store.join("empty.md"), "---\nkind: decision\nsummary: s\nauthor: p\nupdated: 2026-10-02\n---\n\n");
+        write_text(
+            &store.join("empty.md"),
+            "---\nkind: decision\nsummary: s\nauthor: p\nupdated: 2026-10-02\n---\n\n",
+        );
         write_text(&store.join("bad.md"), "---\nkind: decision\nsummary: s\nauthor: p\nstatus: stale\nupdated: 2026-13-40\n---\n\nbody\n");
         write_text(&store.join("open.md"), "---\nkind: decision\nsummary: s\n");
-        fs::write(store.join("bin.md"), b"\xff\xfe not utf-8").unwrap_or_else(|err| fail(&err.to_string()));
+        fs::write(store.join("bin.md"), b"\xff\xfe not utf-8")
+            .unwrap_or_else(|err| fail(&err.to_string()));
         write_text(&store.join("dup.md"), "---\nkind: decision\nkind: finding\nsummary: s\nauthor: p\nupdated: 2026-10-02\nowner: me\ntags: nope\n---\n\nbody\n");
     }
     let check = strings(&["check"]);
@@ -721,9 +896,29 @@ fn extra_steps(oracle: &Oracle, binary: &Path, diffs: &mut Diffs, py_dir: &Path,
     let other_rs = rs_dir.join("elsewhere");
     fs::create_dir(&other_py).unwrap_or_else(|err| fail(&err.to_string()));
     fs::create_dir(&other_rs).unwrap_or_else(|err| fail(&err.to_string()));
-    let argv = strings(&["new", "x", "--kind", "finding", "--summary", "s", "--body", "b"]);
-    let py = oracle.call(&argv, py_dir, &[("SWARMNOTES_DIR", path_str(&other_py))], "");
-    let rs = rust_call(binary, &argv, rs_dir, &[("SWARMNOTES_DIR", path_str(&other_rs))], "");
+    let argv = strings(&[
+        "new",
+        "x",
+        "--kind",
+        "finding",
+        "--summary",
+        "s",
+        "--body",
+        "b",
+    ]);
+    let py = oracle.call(
+        &argv,
+        py_dir,
+        &[("SWARMNOTES_DIR", path_str(&other_py))],
+        "",
+    );
+    let rs = rust_call(
+        binary,
+        &argv,
+        rs_dir,
+        &[("SWARMNOTES_DIR", path_str(&other_rs))],
+        "",
+    );
     let renamed = (rs.0, rs.1.clone(), rs.2.replace("relatum", "examen"));
     // stderr carries the program name only when it fails. Success prints the id.
     if py != renamed && py != rs {
@@ -787,7 +982,10 @@ fn mcp_init_matrix(oracle: &Oracle, binary_mcp: &Path, diffs: &mut Diffs) {
                     .and_then(|s| s.get("result"))
                     .cloned()
                     .unwrap_or(Value::Null);
-                (norm_mcp(&dumps_sorted(dict)), norm_mcp(&dumps_sorted(&inner)))
+                (
+                    norm_mcp(&dumps_sorted(dict)),
+                    norm_mcp(&dumps_sorted(&inner)),
+                )
             }
             None => {
                 let raw = match py_result.get("err") {
@@ -806,7 +1004,10 @@ fn mcp_init_matrix(oracle: &Oracle, binary_mcp: &Path, diffs: &mut Diffs) {
                     .unwrap_or("")
                     .to_string();
                 if rs_text.starts_with("Error executing tool ") {
-                    rs_text = rs_text.split_once(": ").map(|(_, tail)| tail.to_string()).unwrap_or(rs_text);
+                    rs_text = rs_text
+                        .split_once(": ")
+                        .map(|(_, tail)| tail.to_string())
+                        .unwrap_or(rs_text);
                 }
                 (py_text, norm_mcp(&rs_text))
             }
@@ -830,7 +1031,9 @@ struct Session {
 
 impl Session {
     fn start(mut cmd: Command) -> Session {
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let mut child = cmd
             .spawn()
             .unwrap_or_else(|err| fail(&format!("spawn {:?}: {err}", cmd.get_program())));
@@ -841,20 +1044,33 @@ impl Session {
             let _ = err_pipe.read_to_end(&mut data);
             String::from_utf8_lossy(&data).to_string()
         });
-        Session { child, reader, stderr }
+        Session {
+            child,
+            reader,
+            stderr,
+        }
     }
 
     fn send(&mut self, message: &Value, expect: bool) -> Option<Value> {
         let stdin = self.child.stdin.as_mut().expect("stdin");
         let line = format!("{}\n", dumps(message));
-        stdin.write_all(line.as_bytes()).unwrap_or_else(|err| fail(&format!("mcp write: {err}")));
-        stdin.flush().unwrap_or_else(|err| fail(&format!("mcp flush: {err}")));
+        stdin
+            .write_all(line.as_bytes())
+            .unwrap_or_else(|err| fail(&format!("mcp write: {err}")));
+        stdin
+            .flush()
+            .unwrap_or_else(|err| fail(&format!("mcp flush: {err}")));
         if !expect {
             return None;
         }
         let mut reply = String::new();
-        self.reader.read_line(&mut reply).unwrap_or_else(|err| fail(&format!("mcp read: {err}")));
-        Some(json::parse(reply.trim_end()).unwrap_or_else(|_| fail(&format!("mcp replied {reply:?}"))))
+        self.reader
+            .read_line(&mut reply)
+            .unwrap_or_else(|err| fail(&format!("mcp read: {err}")));
+        Some(
+            json::parse(reply.trim_end())
+                .unwrap_or_else(|_| fail(&format!("mcp replied {reply:?}"))),
+        )
     }
 
     fn initialize(&mut self, client: &str) {
@@ -863,7 +1079,8 @@ impl Session {
         ))
         .expect("init json");
         self.send(&init, true);
-        let note = json::parse(r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#).expect("note json");
+        let note = json::parse(r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#)
+            .expect("note json");
         self.send(&note, false);
     }
 
@@ -892,7 +1109,10 @@ fn call_message(id: usize, name: &str, arguments: Value) -> Value {
         ("jsonrpc", json::s("2.0")),
         ("id", Value::Number(id.to_string())),
         ("method", json::s("tools/call")),
-        ("params", json::obj(vec![("name", json::s(name)), ("arguments", arguments)])),
+        (
+            "params",
+            json::obj(vec![("name", json::s(name)), ("arguments", arguments)]),
+        ),
     ])
 }
 
@@ -900,7 +1120,8 @@ fn mcp_round(cmd: Command, calls: &[(String, Value)]) -> (Vec<Value>, String) {
     let mut session = Session::start(cmd);
     session.initialize("parity");
     let mut responses = Vec::new();
-    let list = json::parse(r#"{"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}"#).expect("list json");
+    let list = json::parse(r#"{"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}"#)
+        .expect("list json");
     let listed = session.send(&list, true).unwrap_or(Value::Null);
     responses.push(json::arr(vec![json::s("list"), listed]));
     for (offset, (name, arguments)) in calls.iter().enumerate() {
@@ -913,9 +1134,17 @@ fn mcp_round(cmd: Command, calls: &[(String, Value)]) -> (Vec<Value>, String) {
     (responses, err)
 }
 
-fn mcp_one(binary: &Path, cwd: &Path, env: &[(&str, String)], name: &str, arguments: Value) -> (Value, String) {
+fn mcp_one(
+    binary: &Path,
+    cwd: &Path,
+    env: &[(&str, String)],
+    name: &str,
+    arguments: Value,
+) -> (Value, String) {
     let mut cmd = Command::new(binary);
-    cmd.current_dir(cwd).env("TZ", "UTC").env_remove("SWARMNOTES_DIR");
+    cmd.current_dir(cwd)
+        .env("TZ", "UTC")
+        .env_remove("SWARMNOTES_DIR");
     for (key, value) in env {
         cmd.env(key, value);
     }
@@ -948,8 +1177,12 @@ fn arg(json_text: &str) -> Value {
 fn fold_intentional(responses: &mut [Value]) {
     for entry in responses.iter_mut() {
         let Value::Array(pair) = entry else { continue };
-        let Some(reply) = pair.get_mut(1) else { continue };
-        let Some(result) = member(reply, "result") else { continue };
+        let Some(reply) = pair.get_mut(1) else {
+            continue;
+        };
+        let Some(result) = member(reply, "result") else {
+            continue;
+        };
         if let Some(Value::Array(tools)) = member(result, "tools") {
             // relatum_edit and relatum_append have no Examen counterpart.
             tools.retain(|tool| {
@@ -969,10 +1202,13 @@ fn fold_intentional(responses: &mut [Value]) {
                         schema.retain(|(key, _)| key != "required");
                     }
                 }
-                let properties = member(tool, "inputSchema").and_then(|schema| member(schema, "properties"));
+                let properties =
+                    member(tool, "inputSchema").and_then(|schema| member(schema, "properties"));
                 if let Some(Value::Object(pairs)) = properties {
                     pairs.retain(|(key, _)| {
-                        !RELATUM_ARGS.iter().any(|(tool, arg)| name.ends_with(tool) && key == arg)
+                        !RELATUM_ARGS
+                            .iter()
+                            .any(|(tool, arg)| name.ends_with(tool) && key == arg)
                     });
                     for (_, property) in pairs.iter_mut() {
                         if let Value::Object(fields) = property {
@@ -1013,13 +1249,15 @@ fn fold_validation(text: &str) -> Option<String> {
         let digits = detail.bytes().take_while(u8::is_ascii_digit).count();
         let after = &detail[digits..];
         digits > 0
-            && (after.starts_with(" validation error for ") || after.starts_with(" validation errors for "))
+            && (after.starts_with(" validation error for ")
+                || after.starts_with(" validation errors for "))
             && after
                 .split_once('\n')
                 .is_some_and(|(head, _)| head.ends_with(&format!("{tool}Arguments")))
     };
     let relatum = detail.starts_with("invalid arguments: ") && !detail.contains('\n');
-    (pydantic || relatum).then(|| format!("Error executing tool {tool}: <argument validation error>"))
+    (pydantic || relatum)
+        .then(|| format!("Error executing tool {tool}: <argument validation error>"))
 }
 
 /// Opt-in arguments Examen does not have, as (tool suffix, argument).
@@ -1043,7 +1281,8 @@ const RELATUM_ARGS: [(&str, &str); 12] = [
 /// `{"ok": true, "errors": [], "warnings": []}`, so it is compared as that;
 /// a summary with any count left is compared as it is (and differs).
 fn fold_check_summary(result: &mut Value) {
-    let Some(summary) = member(result, "structuredContent").and_then(|s| member(s, "result")) else {
+    let Some(summary) = member(result, "structuredContent").and_then(|s| member(s, "result"))
+    else {
         return;
     };
     if summary.get("classes").is_none() {
@@ -1054,7 +1293,11 @@ fn fold_check_summary(result: &mut Value) {
         return;
     }
     let ok = summary.get("ok").cloned().unwrap_or(Value::Null);
-    let legacy = json::obj(vec![("ok", ok), ("errors", json::arr(vec![])), ("warnings", json::arr(vec![]))]);
+    let legacy = json::obj(vec![
+        ("ok", ok),
+        ("errors", json::arr(vec![])),
+        ("warnings", json::arr(vec![])),
+    ]);
     *summary = legacy.clone();
     if let Some(Value::Array(content)) = member(result, "content") {
         for item in content.iter_mut() {
@@ -1111,16 +1354,25 @@ fn mcp_suite(python: &str, legacy: &Path, binary_mcp: &Path, diffs: &mut Diffs) 
     fold_intentional(&mut rs_resp);
     let folders = [py_dir.as_path(), rs_dir.as_path()];
     let py_norm = scrub_temp_names(&norm_mcp(&dumps_sorted(&json::arr(py_resp))), &folders);
-    let rs_norm = fold_rust_text(&scrub_temp_names(&norm_mcp(&dumps_sorted(&json::arr(rs_resp))), &folders));
+    let rs_norm = fold_rust_text(&scrub_temp_names(
+        &norm_mcp(&dumps_sorted(&json::arr(rs_resp))),
+        &folders,
+    ));
     if py_norm != rs_norm {
         diffs.add("mcp responses", &py_norm, &rs_norm);
     }
     let py_err_n = scrub_temp_names(&logical_newlines(&norm_mcp(&py_err)), &folders);
-    let rs_err_n = fold_rust_text(&scrub_temp_names(&logical_newlines(&norm_mcp(&rs_err)), &folders));
+    let rs_err_n = fold_rust_text(&scrub_temp_names(
+        &logical_newlines(&norm_mcp(&rs_err)),
+        &folders,
+    ));
     if py_err_n != rs_err_n {
         diffs.add("mcp stderr", &py_err_n, &rs_err_n);
     }
-    let (snap_py, snap_rs) = (snapshot(&py_dir.join(".swarmnotes")), snapshot(&rs_dir.join(".swarmnotes")));
+    let (snap_py, snap_rs) = (
+        snapshot(&py_dir.join(".swarmnotes")),
+        snapshot(&rs_dir.join(".swarmnotes")),
+    );
     if !snap_eq(&snap_py, &snap_rs) {
         diffs.add("mcp files", &snap_repr(&snap_py), &snap_repr(&snap_rs));
     }
@@ -1132,7 +1384,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let default = |name: &str| path_str(&root().join("target").join("debug").join(name));
     let binary = absolute_tool(&args.first().cloned().unwrap_or_else(|| default("relatum")));
-    let binary_mcp = absolute_tool(&args.get(1).cloned().unwrap_or_else(|| default("relatum-mcp")));
+    let binary_mcp = absolute_tool(
+        &args
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| default("relatum-mcp")),
+    );
     std::env::set_var("TZ", "UTC");
     let python = python();
     let legacy = mkdtemp("examen-legacy-");

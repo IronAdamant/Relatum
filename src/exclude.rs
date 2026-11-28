@@ -33,7 +33,9 @@ impl Filter {
             Err(err) => {
                 return Filter {
                     patterns: Vec::new(),
-                    problems: vec![format!("{IGNORE_FILE} cannot be read ({err}); nothing is excluded by it")],
+                    problems: vec![format!(
+                        "{IGNORE_FILE} cannot be read ({err}); nothing is excluded by it"
+                    )],
                 }
             }
         };
@@ -42,7 +44,9 @@ impl Filter {
             Ok(text) => Filter::parse(text),
             Err(_) => Filter {
                 patterns: Vec::new(),
-                problems: vec![format!("{IGNORE_FILE} is not UTF-8; nothing is excluded by it")],
+                problems: vec![format!(
+                    "{IGNORE_FILE} is not UTF-8; nothing is excluded by it"
+                )],
             },
         }
     }
@@ -71,7 +75,11 @@ impl Filter {
                 pattern.pop();
             }
             let segments: Vec<String> = pattern.split('/').map(str::to_string).collect();
-            if pattern.is_empty() || segments.iter().any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+            if pattern.is_empty()
+                || segments
+                    .iter()
+                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            {
                 filter.problems.push(format!(
                     "{IGNORE_FILE} line {number}: `{line}` is skipped; write a path under the store such as m6/scratch/"
                 ));
@@ -94,7 +102,11 @@ impl Filter {
             .find(|pattern| {
                 (is_dir || !pattern.dir_only)
                     && pattern.segments.len() == path.len()
-                    && pattern.segments.iter().zip(path).all(|(pat, name)| glob(pat, name))
+                    && pattern
+                        .segments
+                        .iter()
+                        .zip(path)
+                        .all(|(pat, name)| glob(pat, name))
             })
             .map(|pattern| pattern.line.as_str())
     }
@@ -179,7 +191,11 @@ mod tests {
         let filter = Filter::parse("# working files\n\nm6/leverage-*/\nm5/lead/reviews/\nscratch\n/drafts/*.md\n!keep\na//b\n");
         assert_eq!(filter.problems.len(), 2, "{:?}", filter.problems);
         let root = Path::new("/nonexistent-relatum-root");
-        let hit = |rel: &str| filter.why_excluded(root, &rel.split('/').collect::<Vec<_>>(), false).is_some();
+        let hit = |rel: &str| {
+            filter
+                .why_excluded(root, &rel.split('/').collect::<Vec<_>>(), false)
+                .is_some()
+        };
         assert!(hit("m6/leverage-a/run.md"));
         assert!(!hit("m6/leverage.md"));
         assert!(hit("scratch/x.md"));

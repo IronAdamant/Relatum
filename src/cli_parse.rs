@@ -216,7 +216,11 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
     let batch = cmd == "new" && values.iter().any(|(name, _)| *name == "--batch");
     if batch {
         // A batch file carries every note's fields; nothing else may be given.
-        let mut clash: Vec<String> = positionals.iter().take(1).map(|_| "id".to_string()).collect();
+        let mut clash: Vec<String> = positionals
+            .iter()
+            .take(1)
+            .map(|_| "id".to_string())
+            .collect();
         clash.extend(
             values
                 .iter()
@@ -295,10 +299,17 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
     };
     Ok(match cmd {
         "init" => Command::Init {
-            path: positionals.first().cloned().unwrap_or_else(|| ".".to_string()),
+            path: positionals
+                .first()
+                .cloned()
+                .unwrap_or_else(|| ".".to_string()),
         },
         "new" => Command::New {
-            id: if batch { String::new() } else { positionals.remove(0) },
+            id: if batch {
+                String::new()
+            } else {
+                positionals.remove(0)
+            },
             kind: opt("--kind").unwrap_or_default(),
             summary: opt("--summary").unwrap_or_default(),
             author: opt("--author"),
@@ -366,33 +377,113 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
 fn flags_for(cmd: &str) -> Vec<Flag> {
     match cmd {
         "new" => vec![
-            Flag { name: "--kind", takes: true, required: true },
-            Flag { name: "--summary", takes: true, required: true },
-            Flag { name: "--author", takes: true, required: false },
-            Flag { name: "--tags", takes: true, required: false },
-            Flag { name: "--body", takes: true, required: false },
-            Flag { name: "--supersedes", takes: true, required: false },
-            Flag { name: "--batch", takes: true, required: false },
+            Flag {
+                name: "--kind",
+                takes: true,
+                required: true,
+            },
+            Flag {
+                name: "--summary",
+                takes: true,
+                required: true,
+            },
+            Flag {
+                name: "--author",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--tags",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--body",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--supersedes",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--batch",
+                takes: true,
+                required: false,
+            },
         ],
         "ls" => vec![
-            Flag { name: "--kind", takes: true, required: false },
-            Flag { name: "--tag", takes: true, required: false },
-            Flag { name: "--all", takes: false, required: false },
-            Flag { name: "--limit", takes: true, required: false },
-            Flag { name: "--since", takes: true, required: false },
-            Flag { name: "--details", takes: false, required: false },
-            Flag { name: "--bodies", takes: false, required: false },
+            Flag {
+                name: "--kind",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--tag",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--all",
+                takes: false,
+                required: false,
+            },
+            Flag {
+                name: "--limit",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--since",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--details",
+                takes: false,
+                required: false,
+            },
+            Flag {
+                name: "--bodies",
+                takes: false,
+                required: false,
+            },
         ],
-        "get" => vec![Flag { name: "--last", takes: true, required: false }],
+        "get" => vec![Flag {
+            name: "--last",
+            takes: true,
+            required: false,
+        }],
         "check" => vec![
-            Flag { name: "--summary", takes: false, required: false },
-            Flag { name: "--json", takes: false, required: false },
+            Flag {
+                name: "--summary",
+                takes: false,
+                required: false,
+            },
+            Flag {
+                name: "--json",
+                takes: false,
+                required: false,
+            },
         ],
         "append" => vec![
-            Flag { name: "--heading", takes: true, required: true },
-            Flag { name: "--body", takes: true, required: false },
+            Flag {
+                name: "--heading",
+                takes: true,
+                required: true,
+            },
+            Flag {
+                name: "--body",
+                takes: true,
+                required: false,
+            },
         ],
-        "ready" => vec![Flag { name: "--json", takes: false, required: false }],
+        "ready" => vec![Flag {
+            name: "--json",
+            takes: false,
+            required: false,
+        }],
         _ => Vec::new(),
     }
 }

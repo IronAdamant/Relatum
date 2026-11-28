@@ -99,7 +99,11 @@ fn names(raw: &str) -> Vec<String> {
 }
 
 fn group_names() -> String {
-    GROUPS.iter().map(|(group, _)| *group).collect::<Vec<_>>().join(", ")
+    GROUPS
+        .iter()
+        .map(|(group, _)| *group)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn catalogue() -> String {
@@ -165,7 +169,9 @@ impl Surface {
             for (hidden, label) in check_disable(list).unwrap_or_default() {
                 for tool in hidden {
                     surface.off.retain(|(off, _)| *off != tool);
-                    surface.off.push((tool, Off::Disabled(label.clone(), source)));
+                    surface
+                        .off
+                        .push((tool, Off::Disabled(label.clone(), source)));
                 }
             }
         }
@@ -177,8 +183,14 @@ impl Surface {
     pub fn parse(tools: Option<&str>, disable: Option<&str>) -> Result<Surface, String> {
         validate_env(tools, disable)?;
         Ok(Surface::build(
-            tools.map(|list| Switch { list, source: Source::Env }),
-            disable.map(|list| Switch { list, source: Source::Env }),
+            tools.map(|list| Switch {
+                list,
+                source: Source::Env,
+            }),
+            disable.map(|list| Switch {
+                list,
+                source: Source::Env,
+            }),
         ))
     }
 
@@ -221,7 +233,11 @@ impl Surface {
     fn on_off(&self) -> (String, String) {
         let (mut on, mut off) = (Vec::new(), Vec::new());
         for (group, tools) in GROUPS {
-            let live: Vec<&str> = tools.iter().copied().filter(|tool| self.is_on(tool)).collect();
+            let live: Vec<&str> = tools
+                .iter()
+                .copied()
+                .filter(|tool| self.is_on(tool))
+                .collect();
             if live.len() == tools.len() {
                 on.push(group.to_string());
             } else if live.is_empty() {
@@ -231,7 +247,11 @@ impl Surface {
                 on.push(format!("{group} (only {})", names.join(", ")));
             }
         }
-        let off = if off.is_empty() { "none".to_string() } else { off.join(", ") };
+        let off = if off.is_empty() {
+            "none".to_string()
+        } else {
+            off.join(", ")
+        };
         (on.join(", "), off)
     }
 }
@@ -270,7 +290,12 @@ pub fn parse_agents_md(text: &str) -> FileRules {
         return rules;
     };
     let tool = prog::NAME;
-    let warn = |what: String| format!("AGENTS.md {BLOCK}: {what} for {tool}; groups: {}", group_names());
+    let warn = |what: String| {
+        format!(
+            "AGENTS.md {BLOCK}: {what} for {tool}; groups: {}",
+            group_names()
+        )
+    };
     for line in block {
         let line = line.split('#').next().unwrap_or("").trim();
         let Some((who, rest)) = line.split_once(':') else {
@@ -298,7 +323,9 @@ pub fn parse_agents_md(text: &str) -> FileRules {
                 }
             },
             other => {
-                rules.warnings.push(warn(format!("unknown key \"{other}\" (use tools or disable)")));
+                rules.warnings.push(warn(format!(
+                    "unknown key \"{other}\" (use tools or disable)"
+                )));
                 continue;
             }
         };
@@ -315,7 +342,9 @@ pub fn parse_agents_md(text: &str) -> FileRules {
 fn bad_text(bad: Bad) -> String {
     match bad {
         Bad::Unknown(name) => format!("unknown group \"{name}\""),
-        Bad::Core(name) => format!("group \"{CORE}\" is always on and cannot be disabled (\"{name}\")"),
+        Bad::Core(name) => {
+            format!("group \"{CORE}\" is always on and cannot be disabled (\"{name}\")")
+        }
     }
 }
 
@@ -323,7 +352,10 @@ fn bad_text(bad: Bad) -> String {
 /// Fences are three or more backticks or tildes; the block ends at a line
 /// of at least as many of the same character.
 fn agent_tools_block(text: &str) -> Option<Vec<&str>> {
-    let lines: Vec<&str> = text.lines().map(|line| line.trim_end_matches('\r')).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
     let mut index = 0;
     while index < lines.len() {
         let trimmed = lines[index].trim_start();
@@ -379,7 +411,11 @@ impl Groups {
     /// print before exiting with code 2; AGENTS.md errors are warnings.
     pub fn from_env() -> Result<Groups, String> {
         // An empty value counts as unset, as many hosts write unset entries.
-        let get = |var: &str| std::env::var(var).ok().filter(|value| !value.trim().is_empty());
+        let get = |var: &str| {
+            std::env::var(var)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        };
         Groups::new(get(&tools_var()), get(&disable_var()))
     }
 
@@ -445,8 +481,14 @@ impl Groups {
         let tools = pick(&self.env_tools, &self.file.tools);
         let disable = pick(&self.env_disable, &self.file.disable);
         self.surface = Surface::build(
-            tools.as_ref().map(|(list, source)| Switch { list, source: *source }),
-            disable.as_ref().map(|(list, source)| Switch { list, source: *source }),
+            tools.as_ref().map(|(list, source)| Switch {
+                list,
+                source: *source,
+            }),
+            disable.as_ref().map(|(list, source)| Switch {
+                list,
+                source: *source,
+            }),
         );
     }
 

@@ -24,7 +24,10 @@ fn serve(env: &[(&str, &str)], extra: &[String]) -> Run {
         "relatum-groups-{}-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_relatum-mcp"));
@@ -50,7 +53,10 @@ fn serve(env: &[(&str, &str)], extra: &[String]) -> Run {
     let out = child.wait_with_output().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     Run {
-        lines: BufReader::new(&out.stdout[..]).lines().map(Result::unwrap).collect(),
+        lines: BufReader::new(&out.stdout[..])
+            .lines()
+            .map(Result::unwrap)
+            .collect(),
         stderr: String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"),
         code: out.status.code().unwrap_or(-1),
     }
@@ -66,33 +72,67 @@ fn list_result(run: &Run) -> &str {
 
 fn names(run: &Run) -> Vec<String> {
     let value = json::parse(list_result(run)).unwrap();
-    value.get("tools").and_then(Value::as_array).unwrap().iter()
-        .map(|tool| tool.get("name").and_then(Value::as_str).unwrap().to_string())
+    value
+        .get("tools")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .map(|tool| {
+            tool.get("name")
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_string()
+        })
         .collect()
 }
 
 fn instructions(run: &Run) -> String {
     let value = json::parse(&run.lines[0]).unwrap();
-    value.get("result").and_then(|r| r.get("instructions")).and_then(Value::as_str).unwrap().to_string()
+    value
+        .get("result")
+        .and_then(|r| r.get("instructions"))
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string()
 }
 
 fn call(id: usize, tool: &str) -> String {
-    format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#)
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{{}}}}}}"#
+    )
 }
 
 fn call_text(run: &Run, index: usize) -> (bool, String) {
     let value = json::parse(&run.lines[index]).unwrap();
     let result = value.get("result").unwrap();
     let text = result.get("content").and_then(Value::as_array).unwrap()[0]
-        .get("text").and_then(Value::as_str).unwrap().to_string();
-    (result.get("isError").and_then(Value::as_bool).unwrap(), text)
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    (
+        result.get("isError").and_then(Value::as_bool).unwrap(),
+        text,
+    )
 }
+
+/// Environment variables for one case.
+type Env<'a> = &'a [(&'a str, &'a str)];
 
 fn tools(list: &[&str]) -> Vec<String> {
     list.iter().map(|name| format!("relatum_{name}")).collect()
 }
 
-const ALL: [&str; 8] = ["init", "ls", "get", "new", "edit", "supersede", "check", "append"];
+const ALL: [&str; 8] = [
+    "init",
+    "ls",
+    "get",
+    "new",
+    "edit",
+    "supersede",
+    "check",
+    "append",
+];
 
 /// The groups line when every group is on (only shown once something is configured).
 const ALL_ON: &str = "Tool groups on: core, revise, lint, setup, log. Off: none. To change them, add a line such as \"relatum: disable lint\" to an agent-tools block in AGENTS.md";
@@ -101,11 +141,20 @@ const ALL_ON: &str = "Tool groups on: core, revise, lint, setup, log. Off: none.
 fn default_surface_matches_the_1_5_0_fixture() {
     let run = serve(&[], &[]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    assert_eq!(list_result(&run), include_str!("fixtures/mcp/tools_list_1.5.0.json"));
-    assert_eq!(instructions(&run), include_str!("fixtures/mcp/instructions_1.5.0.txt"));
+    assert_eq!(
+        list_result(&run),
+        include_str!("fixtures/mcp/tools_list_1.5.0.json")
+    );
+    assert_eq!(
+        instructions(&run),
+        include_str!("fixtures/mcp/instructions_1.5.0.txt")
+    );
     // The only change to default initialize output: tools.listChanged is true.
     let init = json::parse(&run.lines[0]).unwrap();
-    let capabilities = init.get("result").and_then(|r| r.get("capabilities")).unwrap();
+    let capabilities = init
+        .get("result")
+        .and_then(|r| r.get("capabilities"))
+        .unwrap();
     assert_eq!(
         json::write_compact(capabilities),
         r#"{"prompts":{"listChanged":false},"resources":{"listChanged":false,"subscribe":false},"tools":{"listChanged":true}}"#
@@ -128,14 +177,29 @@ fn default_surface_matches_the_1_5_0_fixture() {
 
 #[test]
 fn tools_and_disable_filter_by_group_and_by_tool() {
-    let cases: [(&[(&str, &str)], &[&str]); 7] = [
+    let cases: [(Env, &[&str]); 7] = [
         (&[("RELATUM_TOOLS", "lint")], &["ls", "get", "new", "check"]),
-        (&[("RELATUM_TOOLS", " Relatum_Edit , INIT ")], &["init", "ls", "get", "new", "edit"]),
-        (&[("RELATUM_TOOLS", "supersede")], &["ls", "get", "new", "supersede"]),
-        (&[("RELATUM_DISABLE", "revise")], &["init", "ls", "get", "new", "check", "append"]),
-        (&[("RELATUM_DISABLE", "relatum_check,setup")], &["ls", "get", "new", "edit", "supersede", "append"]),
         (
-            &[("RELATUM_TOOLS", "revise,lint"), ("RELATUM_DISABLE", "relatum_supersede")],
+            &[("RELATUM_TOOLS", " Relatum_Edit , INIT ")],
+            &["init", "ls", "get", "new", "edit"],
+        ),
+        (
+            &[("RELATUM_TOOLS", "supersede")],
+            &["ls", "get", "new", "supersede"],
+        ),
+        (
+            &[("RELATUM_DISABLE", "revise")],
+            &["init", "ls", "get", "new", "check", "append"],
+        ),
+        (
+            &[("RELATUM_DISABLE", "relatum_check,setup")],
+            &["ls", "get", "new", "edit", "supersede", "append"],
+        ),
+        (
+            &[
+                ("RELATUM_TOOLS", "revise,lint"),
+                ("RELATUM_DISABLE", "relatum_supersede"),
+            ],
             &["ls", "get", "new", "edit", "check"],
         ),
         (&[("RELATUM_TOOLS", "core")], &["ls", "get", "new"]),
@@ -145,7 +209,13 @@ fn tools_and_disable_filter_by_group_and_by_tool() {
         assert_eq!(run.code, 0, "{env:?}: {}", run.stderr);
         assert_eq!(names(&run), tools(want), "{env:?}");
     }
-    let summary = instructions(&serve(&[("RELATUM_TOOLS", "relatum_edit"), ("RELATUM_DISABLE", "lint")], &[]));
+    let summary = instructions(&serve(
+        &[
+            ("RELATUM_TOOLS", "relatum_edit"),
+            ("RELATUM_DISABLE", "lint"),
+        ],
+        &[],
+    ));
     assert!(
         summary.ends_with(
             "Tool groups on: core, revise (only relatum_edit). Off: lint, setup, log. To change them, add a line such as \"relatum: disable lint\" to an agent-tools block in AGENTS.md; RELATUM_TOOLS / RELATUM_DISABLE are set and take precedence.\n"
@@ -158,8 +228,15 @@ fn tools_and_disable_filter_by_group_and_by_tool() {
 #[test]
 fn a_disabled_tool_says_which_switch_to_change() {
     let run = serve(
-        &[("RELATUM_TOOLS", "revise,setup"), ("RELATUM_DISABLE", "relatum_edit")],
-        &[call(3, "relatum_check"), call(4, "relatum_edit"), call(5, "relatum_ls")],
+        &[
+            ("RELATUM_TOOLS", "revise,setup"),
+            ("RELATUM_DISABLE", "relatum_edit"),
+        ],
+        &[
+            call(3, "relatum_check"),
+            call(4, "relatum_edit"),
+            call(5, "relatum_ls"),
+        ],
     );
     assert_eq!(
         call_text(&run, 2),
@@ -171,8 +248,14 @@ fn a_disabled_tool_says_which_switch_to_change() {
     );
     // Core tools still run (here: no store, so a normal tool error).
     let (is_error, text) = call_text(&run, 4);
-    assert!(is_error && text.contains("relatum_init creates it empty"), "{text}");
-    let by_group = serve(&[("RELATUM_DISABLE", "revise")], &[call(3, "relatum_supersede")]);
+    assert!(
+        is_error && text.contains("relatum_init creates it empty"),
+        "{text}"
+    );
+    let by_group = serve(
+        &[("RELATUM_DISABLE", "revise")],
+        &[call(3, "relatum_supersede")],
+    );
     assert_eq!(
         call_text(&by_group, 2).1,
         r#"tool "relatum_supersede" is disabled (group "revise") by RELATUM_DISABLE; remove "revise" from it to enable"#
@@ -190,7 +273,10 @@ fn unknown_names_stop_the_server_with_exit_2() {
         let run = serve(&[(var, value)], &[]);
         assert_eq!(run.code, 2, "{var}={value}");
         assert!(run.lines.is_empty(), "{var}={value}: {:?}", run.lines);
-        assert_eq!(run.stderr, format!("{var}: unknown group \"{bad}\"; {catalogue}\n"));
+        assert_eq!(
+            run.stderr,
+            format!("{var}: unknown group \"{bad}\"; {catalogue}\n")
+        );
     }
 }
 
@@ -200,13 +286,17 @@ fn core_cannot_be_disabled() {
         let run = serve(&[("RELATUM_DISABLE", value)], &[]);
         assert_eq!(run.code, 2, "{value}");
         assert!(
-            run.stderr.starts_with("RELATUM_DISABLE: group \"core\" is always on and cannot be disabled"),
+            run.stderr
+                .starts_with("RELATUM_DISABLE: group \"core\" is always on and cannot be disabled"),
             "{value}: {}",
             run.stderr
         );
     }
     // An allowlist without core still keeps it.
-    assert_eq!(names(&serve(&[("RELATUM_TOOLS", "setup")], &[])), tools(&["init", "ls", "get", "new"]));
+    assert_eq!(
+        names(&serve(&[("RELATUM_TOOLS", "setup")], &[])),
+        tools(&["init", "ls", "get", "new"])
+    );
 }
 
 #[test]

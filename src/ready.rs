@@ -14,7 +14,9 @@ const RULE_KINDS: &[&str] = &["constraint", "convention", "decision"];
 pub fn report() -> Value {
     // The tools the MCP server would expose in this environment, so `fix`
     // never names one that is off.
-    let surface = Groups::from_env().map(|groups| groups.surface().clone()).unwrap_or_default();
+    let surface = Groups::from_env()
+        .map(|groups| groups.surface().clone())
+        .unwrap_or_default();
     let named = |suffix: &str| surface.is_on(suffix).then(|| prog::shown(suffix));
     let here = std::env::current_dir()
         .map(|dir| store::canonical_dir(dir).display().to_string())
@@ -38,14 +40,25 @@ pub fn report() -> Value {
             return answer(
                 true,
                 "missing",
-                &format!("{}; the first {} creates it", err.message, prog::shown("new")),
+                &format!(
+                    "{}; the first {} creates it",
+                    err.message,
+                    prog::shown("new")
+                ),
                 None,
             )
         }
     };
     let found = match store::walk_notes(&root, "", false) {
         Ok(found) => found,
-        Err(err) => return answer(false, "damaged", &format!("the store cannot be read: {}", err.message), None),
+        Err(err) => {
+            return answer(
+                false,
+                "damaged",
+                &format!("the store cannot be read: {}", err.message),
+                None,
+            )
+        }
     };
     let paths: Vec<&std::path::Path> = found.iter().map(|entry| entry.path.as_path()).collect();
     let (mut rules, mut logs, mut damaged) = (0, 0, 0);

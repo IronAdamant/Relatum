@@ -5,7 +5,11 @@ fn main() {
     // `--version` alone, for every binary; not in the argparse-shaped help.
     if matches!(rest.as_slice(), [flag] if flag == "--version" || flag == "-V") {
         let name = relatum::prog::stem(&argv0);
-        let name = if name.ends_with("-mcp") { name } else { relatum::prog::prog_name(&argv0) };
+        let name = if name.ends_with("-mcp") {
+            name
+        } else {
+            relatum::prog::prog_name(&argv0)
+        };
         println!("{name} {}", relatum::prog::VERSION);
         std::process::exit(0);
     }

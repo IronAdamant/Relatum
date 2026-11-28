@@ -41,7 +41,10 @@ impl Watch {
         let mut changed = Vec::new();
         let mut now = HashMap::with_capacity(found.len());
         for entry in found {
-            let stamp = (entry.modified.unwrap_or(SystemTime::UNIX_EPOCH), entry.len.unwrap_or(0));
+            let stamp = (
+                entry.modified.unwrap_or(SystemTime::UNIX_EPOCH),
+                entry.len.unwrap_or(0),
+            );
             if self.seen.get(&entry.path) != Some(&stamp) {
                 changed.push((entry.id, entry.path.clone()));
             }
@@ -59,7 +62,9 @@ impl Watch {
         let mut problems = 0;
         let unread = changed.len().saturating_sub(MAX_READ);
         for (id, path) in changed.iter().take(MAX_READ) {
-            let Some(line) = problem(&root, id, path) else { continue };
+            let Some(line) = problem(&root, id, path) else {
+                continue;
+            };
             problems += 1;
             if lines.len() < MAX_LINES {
                 lines.push(line);
@@ -69,13 +74,19 @@ impl Watch {
             lines.push(format!(
                 "{} more changed notes have problems{}",
                 problems - lines.len(),
-                check.as_ref().map(|check| format!(" ({check} lists them)")).unwrap_or_default()
+                check
+                    .as_ref()
+                    .map(|check| format!(" ({check} lists them)"))
+                    .unwrap_or_default()
             ));
         }
         if unread > 0 {
             lines.push(format!(
                 "{unread} more note files changed and were not read{}",
-                check.as_ref().map(|check| format!("; {check} looks at every one")).unwrap_or_default()
+                check
+                    .as_ref()
+                    .map(|check| format!("; {check} looks at every one"))
+                    .unwrap_or_default()
             ));
         }
         lines
@@ -100,10 +111,16 @@ fn baseline(files: &[(String, PathBuf)], check: Option<&str>) -> Vec<String> {
     let Some(first) = first else {
         return Vec::new();
     };
-    let notes = if damaged == 1 { "1 note does not load".to_string() } else { format!("{damaged} notes do not load") };
+    let notes = if damaged == 1 {
+        "1 note does not load".to_string()
+    } else {
+        format!("{damaged} notes do not load")
+    };
     vec![format!(
         "{notes} (first: {first}){}",
-        check.map(|check| format!("; {check} groups them with what to do")).unwrap_or_default()
+        check
+            .map(|check| format!("; {check} groups them with what to do"))
+            .unwrap_or_default()
     )]
 }
 
@@ -123,7 +140,11 @@ fn problem(root: &std::path::Path, id: &str, path: &std::path::Path) -> Option<S
         }
     });
     let first = errors.first()?;
-    let more = if errors.len() > 1 { format!(" (+{} more)", errors.len() - 1) } else { String::new() };
+    let more = if errors.len() > 1 {
+        format!(" (+{} more)", errors.len() - 1)
+    } else {
+        String::new()
+    };
     Some(format!("{id} loads, but: {}{more}", explain(first)))
 }
 

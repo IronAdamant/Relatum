@@ -56,7 +56,10 @@ pub struct Lint {
 
 impl Lint {
     pub fn errors(&self) -> usize {
-        self.issues.iter().filter(|issue| issue.severity == Severity::Error).count()
+        self.issues
+            .iter()
+            .filter(|issue| issue.severity == Severity::Error)
+            .count()
     }
 
     pub fn warnings(&self) -> usize {
@@ -99,7 +102,11 @@ pub fn lint(root: &Path, scope: &str) -> NoteResult<Lint> {
                 if broken {
                     damaged += 1;
                 }
-                !broken && grammar::valid_id(id) && meta::parse(&text).get_str("kind").is_some_and(|kind| KINDS.contains(&kind))
+                !broken
+                    && grammar::valid_id(id)
+                    && meta::parse(&text)
+                        .get_str("kind")
+                        .is_some_and(|kind| KINDS.contains(&kind))
             }
             Err(err) => {
                 if !grammar::valid_id(id) {
@@ -125,7 +132,12 @@ fn invalid_id() -> String {
 }
 
 /// Lint one note's text. Also used for the change notice on a single file.
-pub fn note_issues(root: &Path, id: &str, text: &str, push: &mut dyn FnMut(Severity, &str, String)) {
+pub fn note_issues(
+    root: &Path,
+    id: &str,
+    text: &str,
+    push: &mut dyn FnMut(Severity, &str, String),
+) {
     use Severity::{Error, Warning};
     if !grammar::valid_id(id) {
         push(Error, "invalid id", invalid_id());
@@ -133,7 +145,9 @@ pub fn note_issues(root: &Path, id: &str, text: &str, push: &mut dyn FnMut(Sever
     let note = meta::parse(text);
     let from_title = note.summary_from_title().is_some();
     let structural = meta::frontmatter_issues(text);
-    let stop = structural.iter().any(|issue| issue.ends_with("frontmatter"));
+    let stop = structural
+        .iter()
+        .any(|issue| issue.ends_with("frontmatter"));
     for issue in structural {
         if issue == "missing frontmatter" {
             push(Error, "no header", issue);
@@ -155,7 +169,11 @@ pub fn note_issues(root: &Path, id: &str, text: &str, push: &mut dyn FnMut(Sever
     }
     let kind = note.get_str("kind");
     if kind.map(|k| KINDS.contains(&k)) != Some(true) {
-        push(Error, "bad kind", format!("kind must be one of: {}", grammar::joined(KINDS)));
+        push(
+            Error,
+            "bad kind",
+            format!("kind must be one of: {}", grammar::joined(KINDS)),
+        );
     }
     let summary = note.summary();
     if summary.trim().is_empty() {
@@ -227,7 +245,11 @@ pub fn note_issues(root: &Path, id: &str, text: &str, push: &mut dyn FnMut(Sever
 /// names a Relatum tool as the agent sees it; `None` when it is off.
 pub fn fix_for(class: &str, count: usize, tool: &dyn Fn(&str) -> Option<String>) -> String {
     let one = count == 1;
-    let n = if one { "1 file".to_string() } else { format!("{count} files") };
+    let n = if one {
+        "1 file".to_string()
+    } else {
+        format!("{count} files")
+    };
     let has = if one { "has" } else { "have" };
     let is = if one { "is" } else { "are" };
     let not_notes = if one {
@@ -302,7 +324,10 @@ pub const SUMMARY_BYTES: usize = 4000;
 fn summary_with(lint: &Lint, tool: &dyn Fn(&str) -> Option<String>, examples: usize) -> Value {
     let mut classes: Vec<(String, Severity, Vec<&Issue>)> = Vec::new();
     for issue in &lint.issues {
-        match classes.iter_mut().find(|(class, _, _)| *class == issue.class) {
+        match classes
+            .iter_mut()
+            .find(|(class, _, _)| *class == issue.class)
+        {
             Some((_, _, items)) => items.push(issue),
             None => classes.push((issue.class.clone(), issue.severity, vec![issue])),
         }
@@ -409,8 +434,16 @@ pub const PAGE: usize = 100;
 /// When the page does not hold everything, `total`, `offset` and
 /// `next_offset` say how to get the rest.
 pub fn page(lint: &Lint, offset: usize, limit: usize) -> Value {
-    let mut lines: Vec<&Issue> = lint.issues.iter().filter(|i| i.severity == Severity::Error).collect();
-    lines.extend(lint.issues.iter().filter(|i| i.severity == Severity::Warning));
+    let mut lines: Vec<&Issue> = lint
+        .issues
+        .iter()
+        .filter(|i| i.severity == Severity::Error)
+        .collect();
+    lines.extend(
+        lint.issues
+            .iter()
+            .filter(|i| i.severity == Severity::Warning),
+    );
     let total = lines.len();
     let start = offset.min(total);
     let end = offset.saturating_add(limit).min(total);
@@ -461,7 +494,10 @@ pub fn ignore_suggestions(lint: &Lint) -> Vec<String> {
             continue;
         }
         // BTreeMap order puts a parent before its children.
-        if picked.iter().any(|(parent, _)| folder.starts_with(&format!("{parent}/"))) {
+        if picked
+            .iter()
+            .any(|(parent, _)| folder.starts_with(&format!("{parent}/")))
+        {
             continue;
         }
         picked.push((folder.clone(), *files));
@@ -470,10 +506,16 @@ pub fn ignore_suggestions(lint: &Lint) -> Vec<String> {
     // match holds notes.
     let mut groups: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     for (folder, files) in &picked {
-        let (parent, name) = folder.rsplit_once('/').map_or(("", folder.as_str()), |(p, n)| (p, n));
+        let (parent, name) = folder
+            .rsplit_once('/')
+            .map_or(("", folder.as_str()), |(p, n)| (p, n));
         let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
         let key = if stem.len() < name.len() && !stem.is_empty() {
-            if parent.is_empty() { format!("{stem}*") } else { format!("{parent}/{stem}*") }
+            if parent.is_empty() {
+                format!("{stem}*")
+            } else {
+                format!("{parent}/{stem}*")
+            }
         } else {
             folder.clone()
         };
@@ -487,9 +529,15 @@ pub fn ignore_suggestions(lint: &Lint) -> Vec<String> {
             lines.push((key, files));
         } else {
             for (folder, count) in &picked {
-                let (parent, name) = folder.rsplit_once('/').map_or(("", folder.as_str()), |(p, n)| (p, n));
+                let (parent, name) = folder
+                    .rsplit_once('/')
+                    .map_or(("", folder.as_str()), |(p, n)| (p, n));
                 let stem = name.trim_end_matches(|c: char| c.is_ascii_digit());
-                let own = if parent.is_empty() { format!("{stem}*") } else { format!("{parent}/{stem}*") };
+                let own = if parent.is_empty() {
+                    format!("{stem}*")
+                } else {
+                    format!("{parent}/{stem}*")
+                };
                 if *folder == key || (stem.len() < name.len() && own == key) {
                     lines.push((folder.clone(), *count));
                 }
@@ -512,7 +560,10 @@ fn pattern_hits_notes(pattern: &str, under: &BTreeMap<String, (usize, usize)>) -
         let parts: Vec<&str> = folder.split('/').collect();
         *good > 0
             && parts.len() == want.len()
-            && want.iter().zip(&parts).all(|(pat, name)| crate::exclude::glob(pat, name))
+            && want
+                .iter()
+                .zip(&parts)
+                .all(|(pat, name)| crate::exclude::glob(pat, name))
     })
 }
 /// The summary as text for `check --summary`.
@@ -527,12 +578,21 @@ pub fn summary_text(value: &Value) -> String {
     );
     if let Some(classes) = value.get("classes").and_then(Value::as_array) {
         for class in classes {
-            let text = |key: &str| class.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+            let text = |key: &str| {
+                class
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string()
+            };
             out.push_str(&format!(
                 "{} {} x{}: {}\n",
                 text("severity"),
                 text("class"),
-                class.get("count").and_then(Value::as_str_number).unwrap_or(0),
+                class
+                    .get("count")
+                    .and_then(Value::as_str_number)
+                    .unwrap_or(0),
                 text("fix")
             ));
             if let Some(examples) = class.get("examples").and_then(Value::as_array) {
@@ -547,7 +607,10 @@ pub fn summary_text(value: &Value) -> String {
         }
     }
     if n("more_classes") > 0 {
-        out.push_str(&format!("... {} more classes (relatum check lists every line)\n", n("more_classes")));
+        out.push_str(&format!(
+            "... {} more classes (relatum check lists every line)\n",
+            n("more_classes")
+        ));
     }
     if let Some(folders) = value.get("folders").and_then(Value::as_array) {
         if !folders.is_empty() {
@@ -557,7 +620,10 @@ pub fn summary_text(value: &Value) -> String {
                     format!(
                         "{} {}",
                         folder.get("folder").and_then(Value::as_str).unwrap_or(""),
-                        folder.get("errors").and_then(Value::as_str_number).unwrap_or(0)
+                        folder
+                            .get("errors")
+                            .and_then(Value::as_str_number)
+                            .unwrap_or(0)
                     )
                 })
                 .collect();

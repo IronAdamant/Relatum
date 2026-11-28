@@ -12,7 +12,10 @@ pub fn instructions(on: &dyn Fn(&str) -> bool) -> String {
             new = prog::shown("new")
         )
     } else {
-        format!("\nThe first {new} creates the store.", new = prog::shown("new"))
+        format!(
+            "\nThe first {new} creates the store.",
+            new = prog::shown("new")
+        )
     };
     let env = if prog::behind_harness() {
         String::new()
@@ -352,7 +355,13 @@ fn summary_prop(property: Value, description: &str) -> Value {
     let Value::Object(mut pairs) = described(property, description) else {
         unreachable!("described keeps an object")
     };
-    pairs.insert(1, ("maxLength".to_string(), Value::Number(SUMMARY_MAX.to_string())));
+    pairs.insert(
+        1,
+        (
+            "maxLength".to_string(),
+            Value::Number(SUMMARY_MAX.to_string()),
+        ),
+    );
     Value::Object(pairs)
 }
 
@@ -473,10 +482,16 @@ fn edit_schema() -> Value {
     schema(
         &prog::tool("edit"),
         json::obj(vec![
-            ("id", described(str_prop("Id", None), "The note to correct.")),
+            (
+                "id",
+                described(str_prop("Id", None), "The note to correct."),
+            ),
             (
                 "author",
-                described(str_prop("Author", None), "Who is editing; must be the note's author."),
+                described(
+                    str_prop("Author", None),
+                    "Who is editing; must be the note's author.",
+                ),
             ),
             (
                 "summary",
@@ -485,8 +500,14 @@ fn edit_schema() -> Value {
                     &format!("New one-line summary, at most {SUMMARY_MAX} characters."),
                 ),
             ),
-            ("body", described(optional_str("Body"), "New body; replaces the whole body.")),
-            ("tags", described(tags, "New tag slugs; [] removes the tags.")),
+            (
+                "body",
+                described(optional_str("Body"), "New body; replaces the whole body."),
+            ),
+            (
+                "tags",
+                described(tags, "New tag slugs; [] removes the tags."),
+            ),
         ]),
         &["id", "author"],
     )
@@ -516,7 +537,10 @@ fn check_schema() -> Value {
             ),
             (
                 "scope",
-                described(str_prop("Scope", Some("")), "Check one folder only (e.g. m6/fx)."),
+                described(
+                    str_prop("Scope", Some("")),
+                    "Check one folder only (e.g. m6/fx).",
+                ),
             ),
             (
                 "offset",
@@ -551,7 +575,10 @@ fn append_schema() -> Value {
             ),
             (
                 "body",
-                described(str_prop("Body", None), "The entry. Use ### for headings inside it."),
+                described(
+                    str_prop("Body", None),
+                    "The entry. Use ### for headings inside it.",
+                ),
             ),
         ]),
         &["id", "heading", "body"],

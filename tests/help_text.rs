@@ -31,8 +31,14 @@ fn expect(prog: &str, args: &[&str], file: &str) {
     // --json) the same way, and closing lines naming the commands Examen did
     // not have to the top-level help.
     for (suffix, options) in [
-        ("_get_h", include_str!("fixtures/help/relatum_get_options.txt")),
-        ("_check_h", include_str!("fixtures/help/relatum_check_options.txt")),
+        (
+            "_get_h",
+            include_str!("fixtures/help/relatum_get_options.txt"),
+        ),
+        (
+            "_check_h",
+            include_str!("fixtures/help/relatum_check_options.txt"),
+        ),
     ] {
         if file.ends_with(suffix) {
             let (head, _) = expected.split_once("options:\n").unwrap();
@@ -52,18 +58,32 @@ fn expect(prog: &str, args: &[&str], file: &str) {
         // options. The usage line and everything before "options:" stay
         // byte-for-byte what argparse printed; the options block is
         // argparse's own output for the extended parser.
-        let (head, _) = expected.split_once("options:
-").unwrap();
-        let (out_head, out_options) = out.split_once("options:
-").unwrap();
+        let (head, _) = expected
+            .split_once(
+                "options:
+",
+            )
+            .unwrap();
+        let (out_head, out_options) = out
+            .split_once(
+                "options:
+",
+            )
+            .unwrap();
         assert_eq!(out_head, head, "{file}");
         let options = if file.ends_with("_ls_h") {
             include_str!("fixtures/help/relatum_ls_options.txt")
         } else {
             include_str!("fixtures/help/relatum_new_options.txt")
         };
-        assert_eq!(format!("options:
-{out_options}"), options, "{file}");
+        assert_eq!(
+            format!(
+                "options:
+{out_options}"
+            ),
+            options,
+            "{file}"
+        );
         return;
     }
     assert_eq!(out, expected, "{file}");

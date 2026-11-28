@@ -37,16 +37,21 @@ impl Note {
     /// The summary readers show: `summary`, or `title` when `summary` is
     /// missing, blank, or a list (FORMAT rule: `title` is a synonym).
     pub fn summary(&self) -> &str {
-        self.summary_from_title().unwrap_or_else(|| self.get_str("summary").unwrap_or(""))
+        self.summary_from_title()
+            .unwrap_or_else(|| self.get_str("summary").unwrap_or(""))
     }
 
     /// `Some(title)` when the summary is taken from `title`.
     pub fn summary_from_title(&self) -> Option<&str> {
-        let usable = self.get_str("summary").is_some_and(|text| !text.trim().is_empty());
+        let usable = self
+            .get_str("summary")
+            .is_some_and(|text| !text.trim().is_empty());
         if usable {
             return None;
         }
-        self.get_str("title").map(str::trim).filter(|text| !text.is_empty())
+        self.get_str("title")
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
     }
 
     pub fn set(&mut self, key: &str, value: MetaVal) {
@@ -92,7 +97,11 @@ pub fn read_note_texts(paths: &[&Path]) -> Vec<NoteResult<String>> {
         let workers: Vec<_> = paths
             .chunks(chunk)
             .map(|part| {
-                scope.spawn(move || part.iter().map(|path| read_note_text(path)).collect::<Vec<_>>())
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|path| read_note_text(path))
+                        .collect::<Vec<_>>()
+                })
             })
             .collect();
         workers
@@ -169,7 +178,9 @@ pub fn parse(text: &str) -> Note {
 /// Unknown keys never stop a note from loading.
 pub fn load_problem(text: &str) -> Option<String> {
     let block = match split_frontmatter(text) {
-        Block::Missing => return Some("no header (the file does not start with a --- line)".into()),
+        Block::Missing => {
+            return Some("no header (the file does not start with a --- line)".into())
+        }
         Block::Unclosed => return Some("header is not closed (no second --- line)".into()),
         Block::Closed(block) => block,
     };
@@ -178,7 +189,10 @@ pub fn load_problem(text: &str) -> Option<String> {
             continue;
         }
         if !line.contains(':') {
-            return Some(format!("header line is not key: value: {}", clip(line.trim(), 40)));
+            return Some(format!(
+                "header line is not key: value: {}",
+                clip(line.trim(), 40)
+            ));
         }
     }
     let note = parse(text);
@@ -204,7 +218,10 @@ pub fn load_problem(text: &str) -> Option<String> {
         match target {
             Some(MetaVal::Str(next)) if crate::grammar::valid_id(next) => {}
             Some(MetaVal::Str(next)) if !next.is_empty() => {
-                return Some(format!("superseded_by `{}` is not a note id", clip(next, 60)))
+                return Some(format!(
+                    "superseded_by `{}` is not a note id",
+                    clip(next, 60)
+                ))
             }
             _ => return Some("status is superseded but superseded_by is missing".into()),
         }

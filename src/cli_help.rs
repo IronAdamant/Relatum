@@ -62,10 +62,7 @@ fn usage_lines(prog: &str, cmd: Option<&str>) -> Vec<String> {
 
 fn parts(cmd: Option<&str>) -> (&'static [&'static str], &'static [&'static str]) {
     match cmd {
-        None => (
-            &["[-h]"],
-            &["{init,new,ls,get,supersede,check}", "..."],
-        ),
+        None => (&["[-h]"], &["{init,new,ls,get,supersede,check}", "..."]),
         Some("init") => (&["[-h]"], &["[path]"]),
         Some("new") => (
             &[

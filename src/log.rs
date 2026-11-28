@@ -16,7 +16,9 @@ pub fn section_starts(body: &str) -> Vec<usize> {
     let mut fence: Option<&str> = None;
     let mut at = 0;
     for line in body.split_inclusive('\n') {
-        let fence_mark = ["```", "~~~"].into_iter().find(|mark| line.starts_with(mark));
+        let fence_mark = ["```", "~~~"]
+            .into_iter()
+            .find(|mark| line.starts_with(mark));
         match (fence, fence_mark) {
             (None, Some(mark)) => fence = Some(mark),
             (Some(open), Some(mark)) if open == mark => fence = None,
@@ -59,10 +61,14 @@ pub struct Appended {
 pub fn append(root: &Path, note_id: &str, heading: &str, body: &str) -> NoteResult<Appended> {
     let heading = heading.trim().trim_start_matches('#').trim();
     if heading.is_empty() {
-        return Err(NoteError::new("missing heading: give the section a short title"));
+        return Err(NoteError::new(
+            "missing heading: give the section a short title",
+        ));
     }
     if heading.contains(['\n', '\r']) {
-        return Err(NoteError::new("heading must be one line; put the detail in the body"));
+        return Err(NoteError::new(
+            "heading must be one line; put the detail in the body",
+        ));
     }
     let len = heading.chars().count();
     if len > SUMMARY_MAX {
@@ -72,7 +78,9 @@ pub fn append(root: &Path, note_id: &str, heading: &str, body: &str) -> NoteResu
     }
     let body = body.replace("\r\n", "\n").replace('\r', "\n");
     if body.trim().is_empty() {
-        return Err(NoteError::new("empty body: write what happened under the heading"));
+        return Err(NoteError::new(
+            "empty body: write what happened under the heading",
+        ));
     }
     if let Some(&start) = section_starts(&body).first() {
         let number = body[..start].matches('\n').count() + 1;
@@ -82,7 +90,7 @@ pub fn append(root: &Path, note_id: &str, heading: &str, body: &str) -> NoteResu
     }
     let path = store::note_path(root, note_id)?;
     let _lock = Lock::take(&path)?;
-    let mut note = store::load(root, note_id)?;
+    let mut note = busy_retry(|| store::load(root, note_id))?;
     if note.get_str("status") == Some("superseded") {
         let next = note.get_str("superseded_by").unwrap_or("?");
         return Err(NoteError::new(format!(
@@ -108,12 +116,35 @@ pub fn append(root: &Path, note_id: &str, heading: &str, body: &str) -> NoteResu
     note.body = text;
     let today = clock::today();
     note.set("updated", MetaVal::Str(today.clone()));
-    meta::write_note_file(&path, &meta::render(&note)).map_err(|err| NoteError::new(err.to_string()))?;
+    let text = meta::render(&note);
+    busy_retry(|| {
+        meta::write_note_file(&path, &text).map_err(|err| NoteError::new(err.to_string()))
+    })?;
     Ok(Appended {
         heading: heading_line,
         sections: section_starts(&note.body).len(),
         updated: today,
     })
+}
+
+/// Run `step` again for up to two seconds while Windows reports the file
+/// busy (os error 5 or 32): a virus scanner or indexer opens a freshly
+/// written note without delete sharing for a moment.
+fn busy_retry<T>(mut step: impl FnMut() -> NoteResult<T>) -> NoteResult<T> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match step() {
+            Err(err)
+                if cfg!(windows)
+                    && (err.message.contains("(os error 5)")
+                        || err.message.contains("(os error 32)"))
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(3));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// A lock file beside the note, held for one append. A lock older than
@@ -131,11 +162,17 @@ impl Lock {
         let path = note.with_file_name(format!(".{name}.lock"));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
                 Ok(_) => return Ok(Lock { path }),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     // The note's folder does not exist: let load() say so.
-                    return Ok(Lock { path: std::path::PathBuf::new() });
+                    return Ok(Lock {
+                        path: std::path::PathBuf::new(),
+                    });
                 }
                 Err(err)
                     if matches!(
@@ -186,9 +223,15 @@ mod tests {
         assert_eq!(total, 3);
         assert!(last.starts_with("## 2026-11-29 10:00Z two\n"), "{last}");
         assert!(last.ends_with("## three\nc"), "{last}");
-        assert_eq!(last_sections(body, 9).0, body[body.find("## 2026").unwrap()..].trim_end());
+        assert_eq!(
+            last_sections(body, 9).0,
+            body[body.find("## 2026").unwrap()..].trim_end()
+        );
         assert_eq!(last_heading(body).as_deref(), Some("three"));
         assert_eq!(last_sections("no sections\n", 2), (String::new(), 0));
-        assert_eq!(section_starts("##no space\n #  ## x\n"), Vec::<usize>::new());
+        assert_eq!(
+            section_starts("##no space\n #  ## x\n"),
+            Vec::<usize>::new()
+        );
     }
 }

@@ -8,7 +8,12 @@ use crate::prog;
 use crate::store;
 use std::path::Path;
 
-pub fn run(args: &[String], prog_name: &str, stdin: &str, stdin_is_tty: bool) -> (i32, String, String) {
+pub fn run(
+    args: &[String],
+    prog_name: &str,
+    stdin: &str,
+    stdin_is_tty: bool,
+) -> (i32, String, String) {
     prog::set_current(prog_name);
     let mut out = String::new();
     let mut err = String::new();
@@ -26,7 +31,8 @@ pub fn run(args: &[String], prog_name: &str, stdin: &str, stdin_is_tty: bool) ->
             err.push_str(&format!("{who}: error: {message}\n"));
             2
         }
-        Parsed::Run(cmd) => match dispatch(cmd, stdin, stdin_is_tty, &mut out, &mut err, prog_name) {
+        Parsed::Run(cmd) => match dispatch(cmd, stdin, stdin_is_tty, &mut out, &mut err, prog_name)
+        {
             Ok(code) => code,
             Err(error) => {
                 err.push_str(&format!("{prog_name}: {error}\n"));
@@ -47,15 +53,15 @@ fn dispatch(
 ) -> Result<i32, NoteError> {
     match cmd {
         Command::Init { path } => {
-            let root = Path::new(if path.is_empty() { "." } else { path.as_str() }).join(crate::grammar::DIR_NAME);
+            let root = Path::new(if path.is_empty() { "." } else { path.as_str() })
+                .join(crate::grammar::DIR_NAME);
             store::ensure_store(&root)?;
             out.push_str(&store::init_display(&path));
             out.push('\n');
             Ok(0)
         }
         Command::New {
-            batch: Some(file),
-            ..
+            batch: Some(file), ..
         } => {
             let text = if file == "-" {
                 stdin.to_string()
@@ -169,13 +175,12 @@ fn dispatch(
                         if index > 0 {
                             out.push('\n');
                         }
-                        let is_log = resolved.note.get_str("kind") == Some(crate::grammar::LOG_KIND);
+                        let is_log =
+                            resolved.note.get_str("kind") == Some(crate::grammar::LOG_KIND);
                         if let (Some(n), true) = (last, is_log) {
                             let (tail, total) = crate::log::last_sections(&resolved.note.body, n);
-                            resolved.note.body = format!(
-                                "(last {} of {total} sections)\n{tail}\n",
-                                n.min(total)
-                            );
+                            resolved.note.body =
+                                format!("(last {} of {total} sections)\n{tail}\n", n.min(total));
                         }
                         out.push_str(&ops::format_get(&resolved));
                     }
@@ -227,7 +232,10 @@ fn dispatch(
             };
             let root = store::find_root()?;
             let done = crate::log::append(&root, &id, &heading, &body)?;
-            out.push_str(&format!("{id}: ## {} ({} sections)\n", done.heading, done.sections));
+            out.push_str(&format!(
+                "{id}: ## {} ({} sections)\n",
+                done.heading, done.sections
+            ));
             Ok(0)
         }
         Command::Ready { json } => {
@@ -236,7 +244,13 @@ fn dispatch(
                 out.push_str(&crate::json::write_compact(&report));
                 out.push('\n');
             } else {
-                let text = |key: &str| report.get(key).and_then(crate::json::Value::as_str).unwrap_or("").to_string();
+                let text = |key: &str| {
+                    report
+                        .get(key)
+                        .and_then(crate::json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                };
                 out.push_str(&format!("{}\n", text("summary")));
                 let fix = text("fix");
                 if !fix.is_empty() {
@@ -253,11 +267,14 @@ pub fn main_from_env(args: &[String], prog_name: &str) -> i32 {
     let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let mut stdin = String::new();
     let needs_stdin = match cli_parse::parse(args) {
-        Parsed::Run(Command::New { batch: Some(file), .. }) => file == "-",
+        Parsed::Run(Command::New {
+            batch: Some(file), ..
+        }) => file == "-",
         Parsed::Run(Command::New { body: None, .. }) => true,
         Parsed::Run(Command::Append { body: None, .. }) => true,
         _ => false,
-    };    if needs_stdin && !stdin_is_tty {
+    };
+    if needs_stdin && !stdin_is_tty {
         let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin);
     }
     let (code, out, err) = run(args, prog_name, &stdin, !needs_stdin || stdin_is_tty);

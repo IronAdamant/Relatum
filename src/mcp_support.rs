@@ -53,16 +53,29 @@ pub(crate) fn bool_or(args: &Value, key: &str, default: bool) -> bool {
     }
 }
 
-pub(crate) fn require_str<'a>(args: &'a Value, key: &str, defaulted: bool) -> Result<Option<&'a str>, InvokeErr> {
+pub(crate) fn require_str<'a>(
+    args: &'a Value,
+    key: &str,
+    defaulted: bool,
+) -> Result<Option<&'a str>, InvokeErr> {
     match lookup(args, key) {
         Some(Value::String(text)) => Ok(Some(text)),
         None if defaulted => Ok(None),
         Some(value) => Err(type_error(&prog::tool("init"), key, Want::Str, value)),
-        None => Err(type_error(&prog::tool("init"), key, Want::Str, &Value::Null)),
+        None => Err(type_error(
+            &prog::tool("init"),
+            key,
+            Want::Str,
+            &Value::Null,
+        )),
     }
 }
 
-pub(crate) fn require_present_str(tool: &str, args: &Value, key: &str) -> Result<String, InvokeErr> {
+pub(crate) fn require_present_str(
+    tool: &str,
+    args: &Value,
+    key: &str,
+) -> Result<String, InvokeErr> {
     match lookup(args, key) {
         Some(Value::String(text)) => Ok(text.clone()),
         None => Err(missing(tool, key, args)),
@@ -70,7 +83,11 @@ pub(crate) fn require_present_str(tool: &str, args: &Value, key: &str) -> Result
     }
 }
 
-pub(crate) fn require_string_list(tool: &str, args: &Value, key: &str) -> Result<Vec<String>, InvokeErr> {
+pub(crate) fn require_string_list(
+    tool: &str,
+    args: &Value,
+    key: &str,
+) -> Result<Vec<String>, InvokeErr> {
     match lookup(args, key) {
         None => Err(missing(tool, key, args)),
         Some(Value::Array(items)) => {
@@ -141,7 +158,12 @@ pub(crate) fn optional_int(tool: &str, args: &Value, key: &str) -> Result<Option
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(text)) => match text.parse::<i64>() {
             Ok(n) => Ok(Some(n)),
-            Err(_) => Err(type_error(tool, key, Want::Int, &Value::Number(text.clone()))),
+            Err(_) => Err(type_error(
+                tool,
+                key,
+                Want::Int,
+                &Value::Number(text.clone()),
+            )),
         },
         Some(value) => Err(type_error(tool, key, Want::Int, value)),
     }
@@ -210,13 +232,26 @@ fn missing(tool: &str, key: &str, args: &Value) -> InvokeErr {
     if fields.is_empty() {
         fields.push(key.to_string());
     }
-    let word = if fields.len() == 1 { "argument" } else { "arguments" };
+    let word = if fields.len() == 1 {
+        "argument"
+    } else {
+        "arguments"
+    };
     // relatum_new also takes a batch instead of one note's fields.
-    let or_batch = if tool == prog::tool("new") { ", or notes" } else { "" };
+    let or_batch = if tool == prog::tool("new") {
+        ", or notes"
+    } else {
+        ""
+    };
     let text = format!(
         "{INVALID}missing required {word} {}. {tool} needs {}{or_batch}.",
         fields.join(", "),
-        and_list(required.iter().copied().chain((!required.contains(&key)).then_some(key)))
+        and_list(
+            required
+                .iter()
+                .copied()
+                .chain((!required.contains(&key)).then_some(key))
+        )
     );
     let mut sorted = fields;
     sorted.sort();
@@ -270,20 +305,20 @@ pub(crate) fn store_for_init(path: &str) -> Result<PathBuf, NoteError> {
     if path.trim().is_empty() {
         return Err(NoteError::new(refusal(path)));
     }
-    let requested = resolve_user(Path::new(path)).map_err(|err| {
-        NoteError::new(format!("{} ({err})", refusal(path)))
-    })?;
+    let requested = resolve_user(Path::new(path))
+        .map_err(|err| NoteError::new(format!("{} ({err})", refusal(path))))?;
     let cwd = resolve_user(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
         .unwrap_or_else(|_| PathBuf::from("."));
     let env = std::env::var("SWARMNOTES_DIR").unwrap_or_default();
     let env = env.trim();
-    let store = if env.is_empty() {
-        None
-    } else {
-        Some(resolve_user(Path::new(env)).map_err(|err| {
-            NoteError::new(format!("SWARMNOTES_DIR={env} is not usable: {err}"))
-        })?)
-    };
+    let store =
+        if env.is_empty() {
+            None
+        } else {
+            Some(resolve_user(Path::new(env)).map_err(|err| {
+                NoteError::new(format!("SWARMNOTES_DIR={env} is not usable: {err}"))
+            })?)
+        };
     if let Some(store) = &store {
         if paths_match(&requested, store) {
             return Ok(store.clone());

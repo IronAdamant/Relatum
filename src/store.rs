@@ -71,10 +71,9 @@ pub fn note_id_of(root: &Path, path: &Path) -> String {
     let mut text = rel.to_string_lossy().replace('\\', "/");
     if let Some(stripped) = text.strip_suffix(".md") {
         text = stripped.to_string();
-    } else if cfg!(windows) {
-        if text.len() >= 3 && text[text.len() - 3..].eq_ignore_ascii_case(".md") {
-            text.truncate(text.len() - 3);
-        }
+    } else if cfg!(windows) && text.len() >= 3 && text[text.len() - 3..].eq_ignore_ascii_case(".md")
+    {
+        text.truncate(text.len() - 3);
     }
     text
 }
@@ -139,7 +138,10 @@ pub fn walk_notes(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found
             return Ok(Vec::new());
         }
     }
-    let walk = Walk { filter: &filter, timed };
+    let walk = Walk {
+        filter: &filter,
+        timed,
+    };
     walk.dir(&base, &mut rel.clone(), &mut files)?;
     files.sort_by(|a, b| a.0.components().cmp(b.0.components()));
     Ok(files
@@ -164,7 +166,12 @@ impl Walk<'_> {
     /// One folder of the store. `rel` is its path from the root. Names
     /// starting with `.`, folders holding `.not-notes`, and paths matching
     /// `.relatumignore` are skipped with everything below them.
-    fn dir(&self, dir: &Path, rel: &mut Vec<String>, out: &mut Vec<(PathBuf, Stamp)>) -> NoteResult<()> {
+    fn dir(
+        &self,
+        dir: &Path,
+        rel: &mut Vec<String>,
+        out: &mut Vec<(PathBuf, Stamp)>,
+    ) -> NoteResult<()> {
         if !rel.is_empty() && exclude::has_marker(dir) {
             return Ok(());
         }
@@ -185,7 +192,7 @@ impl Walk<'_> {
             } else {
                 (ft.is_dir(), ft.is_file())
             };
-            if !is_dir && !(is_file && is_md_name(&name)) {
+            if !(is_dir || is_file && is_md_name(&name)) {
                 continue;
             }
             rel.push(text.to_string());
@@ -202,9 +209,14 @@ impl Walk<'_> {
                 let stamp = if !self.timed {
                     None
                 } else if ft.is_symlink() {
-                    fs::metadata(&path).ok().and_then(|meta| Some((meta.modified().ok()?, meta.len())))
+                    fs::metadata(&path)
+                        .ok()
+                        .and_then(|meta| Some((meta.modified().ok()?, meta.len())))
                 } else {
-                    entry.metadata().ok().and_then(|meta| Some((meta.modified().ok()?, meta.len())))
+                    entry
+                        .metadata()
+                        .ok()
+                        .and_then(|meta| Some((meta.modified().ok()?, meta.len())))
                 };
                 out.push((path, stamp));
             }
