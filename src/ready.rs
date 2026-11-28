@@ -21,23 +21,25 @@ pub fn report() -> Value {
         .unwrap_or_else(|_| ".".to_string());
     let root = match store::locate() {
         Ok(Some(root)) => root,
+        // Ready means a call works now with no set-up step: the first
+        // relatum_new creates the store by itself.
         Ok(None) => {
             return answer(
-                false,
+                true,
                 "missing",
                 &format!(
                     "no {DIR_NAME} store in {here} or above; the first {} creates it",
                     prog::shown("new")
                 ),
-                named("init"),
+                None,
             )
         }
         Err(err) => {
             return answer(
-                false,
+                true,
                 "missing",
                 &format!("{}; the first {} creates it", err.message, prog::shown("new")),
-                named("init"),
+                None,
             )
         }
     };
@@ -70,8 +72,10 @@ pub fn report() -> Value {
     let counts = format!("{notes} notes ({rules} rules, {logs} logs)");
     match first {
         None => answer(true, "ready", &counts, None),
+        // The notes that load are still served (and the rules among them),
+        // so the store is usable; the summary names the first cause.
         Some(first) => answer(
-            false,
+            true,
             "damaged",
             &format!("{damaged} of {notes} notes do not load; first {first}"),
             named("check"),

@@ -53,7 +53,26 @@ CLI and a stdio MCP server over the same files. No service, no account.
   note.
 - `new --batch FILE` writes several notes from a JSON array, all or none.
   `ls --bodies` prints each note's body too, so one call reads a scope.
-- `check` lints the store.
+- A running record (a lane's decisions, appended all day) is a `log` note:
+  `relatum append ID --heading "..."` adds a dated section, and
+  `relatum get ID --last 2` (or `relatum_get` with `last: 2`) reads only the
+  end. A log has no word limit and is not a rule.
+- Working files do not belong in the store, but if they are there, list
+  their folders in `.swarmnotes/.relatumignore` (one path per line, `*`
+  within a name, a trailing `/` for a folder) or put an empty `.not-notes`
+  file in the folder. Excluded files are invisible to every command and to
+  lint. Names starting with `.` are never notes.
+- `check` lints the store. `check --summary` (and `relatum_check` by
+  default) answers in a few kilobytes however large the store is: counts by
+  problem and by folder, two examples of each, what to do, and
+  `.relatumignore` lines for folders where nothing looks like a note.
+- A hand-written header with `title` instead of `summary` still loads (the
+  title is the summary, and lint warns); unknown keys are kept and reported
+  by lint but never stop a note from loading. Over MCP, the next call after
+  a note file changed names it if it no longer loads.
+- `relatum ready --json` prints one line saying whether the store is usable
+  (`ready`, `missing`, `damaged`, with counts or the first cause), for hosts
+  such as Mem-Harness.
 
 The store is the nearest `.swarmnotes/` walking up from the working
 directory, or `$SWARMNOTES_DIR`. Any agent that can read files can take
@@ -114,11 +133,17 @@ env = { SWARMNOTES_DIR = "/absolute/path/to/project/.swarmnotes" }
 ```
 
 Tools: `relatum_init`, `relatum_ls`, `relatum_get`, `relatum_new`,
-`relatum_edit`, `relatum_supersede`, `relatum_check`. Results are compact JSON, and errors
-say what to call next. Each call is a model turn, so the tools save turns:
-`relatum_new` takes `supersedes` (replace a note in one call) and `notes`
-(several notes in one call, all or none), and `relatum_ls` takes
-`include_bodies` (list and read in one call). Each tool's description says when it beats grep or
+`relatum_edit`, `relatum_supersede`, `relatum_check`, `relatum_append`.
+Results are compact JSON, and errors say what to call next. Each call is a
+model turn, so the tools save turns: `relatum_new` takes `supersedes`
+(replace a note in one call) and `notes` (several notes in one call, all or
+none), and `relatum_ls` takes `include_bodies` (list and read in one call).
+The first `relatum_new` in a project with no store creates it (where
+`relatum_init` would) and says so in its reply. `relatum_ls`, `relatum_get`
+and `relatum_check` carry `readOnlyHint`. Behind Mem-Harness
+(`MEM_HARNESS=1`) hints name tools with `MEM_HARNESS_TOOL_PREFIX` and leave
+out standalone setup advice; a hint never names a tool that is switched
+off. Each tool's description says when it beats grep or
 asking (handoff notes after a context refresh, api notes between agents).
 To teach agents the protocol, paste
 [AGENTS.snippet.md](AGENTS.snippet.md) into the project's `CLAUDE.md` or
@@ -140,6 +165,7 @@ comma-separated, and may be groups or tool names):
 | `revise` | `relatum_edit`, `relatum_supersede` | none |
 | `lint` | `relatum_check` | none |
 | `setup` | `relatum_init` | none |
+| `log` | `relatum_append` | none |
 
 ```json
 "env": { "RELATUM_DISABLE": "lint,setup" }
@@ -152,8 +178,8 @@ groups that are on and how to change them. A hidden tool is absent
 from `tools/list`, and calling it anyway returns one line saying which
 variable to change. An unknown name, or trying to disable `core`, stops
 the server at startup with exit code 2 and a one-line message, so the host
-shows it as failed. The `tools/list` result is 8654 bytes with every
-group on and 5311 bytes with `RELATUM_TOOLS=core` (1.4.0: 7592 and 4301).
+shows it as failed. The `tools/list` result is 9548 bytes with every
+group on and 5079 bytes with `RELATUM_TOOLS=core` (1.4.0: 7592 and 4301).
 `relatum_new` can supersede with `revise` off. The CLI ignores both
 variables.
 

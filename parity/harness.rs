@@ -218,7 +218,20 @@ fn rust_call(binary: &Path, args: &[String], cwd: &Path, env: &[(&str, String)],
     for (key, value) in env {
         cmd.env(key, value);
     }
-    run(cmd, stdin)
+    let (code, out, err) = run(cmd, stdin);
+    (code, fold_rust_text(&out), fold_rust_text(&err))
+}
+
+/// Relatum 1.5.0's intentional text changes, undone on the Rust side before
+/// comparing: `log` in the list of kinds (errors and `new -h`), and the
+/// top-level help's closing lines naming `append` and `ready`.
+fn fold_rust_text(text: &str) -> String {
+    text.replace(", attempt, log", ", attempt")
+        .replace("|att\n                     empt|log\n", "|att\n                     empt\n")
+        .replace(
+            "\nalso: append (add a dated section to a log note),\n      ready (one line: can the store be used; --json for tools)\n",
+            "",
+        )
 }
 
 /// Every file under `root`, keyed by its POSIX relative path, in `os.walk`
@@ -938,15 +951,18 @@ fn fold_intentional(responses: &mut [Value]) {
         let Some(reply) = pair.get_mut(1) else { continue };
         let Some(result) = member(reply, "result") else { continue };
         if let Some(Value::Array(tools)) = member(result, "tools") {
-            // relatum_edit has no Examen counterpart.
-            tools.retain(|tool| !matches!(tool.get("name"), Some(Value::String(name)) if name.ends_with("_edit")));
+            // relatum_edit and relatum_append have no Examen counterpart.
+            tools.retain(|tool| {
+                !matches!(tool.get("name"), Some(Value::String(name)) if name.ends_with("_edit") || name.ends_with("_append"))
+            });
             for tool in tools.iter_mut() {
                 let name = match member(tool, "name") {
                     Some(Value::String(name)) => name.clone(),
                     _ => String::new(),
                 };
+                // annotations (readOnlyHint) are new in Relatum 1.5.0.
                 if let Value::Object(pairs) = tool {
-                    pairs.retain(|(key, _)| key != "description");
+                    pairs.retain(|(key, _)| key != "description" && key != "annotations");
                 }
                 if name.ends_with("_new") {
                     if let Some(Value::Object(schema)) = member(tool, "inputSchema") {
@@ -966,6 +982,7 @@ fn fold_intentional(responses: &mut [Value]) {
                 }
             }
         }
+        fold_check_summary(result);
         let is_error = matches!(member(result, "isError"), Some(Value::Bool(true)));
         if let Some(Value::Array(content)) = member(result, "content") {
             for item in content.iter_mut() {
@@ -1006,7 +1023,7 @@ fn fold_validation(text: &str) -> Option<String> {
 }
 
 /// Opt-in arguments Examen does not have, as (tool suffix, argument).
-const RELATUM_ARGS: [(&str, &str); 7] = [
+const RELATUM_ARGS: [(&str, &str); 12] = [
     ("_ls", "limit"),
     ("_ls", "since"),
     ("_ls", "details"),
@@ -1014,7 +1031,39 @@ const RELATUM_ARGS: [(&str, &str); 7] = [
     ("_get", "include_superseded"),
     ("_new", "supersedes"),
     ("_new", "notes"),
+    ("_get", "last"),
+    ("_check", "full"),
+    ("_check", "scope"),
+    ("_check", "offset"),
+    ("_check", "limit"),
 ];
+
+/// Relatum 1.5.0's relatum_check answers with a summary by default. A
+/// summary that found nothing is the same fact as Examen's
+/// `{"ok": true, "errors": [], "warnings": []}`, so it is compared as that;
+/// a summary with any count left is compared as it is (and differs).
+fn fold_check_summary(result: &mut Value) {
+    let Some(summary) = member(result, "structuredContent").and_then(|s| member(s, "result")) else {
+        return;
+    };
+    if summary.get("classes").is_none() {
+        return;
+    }
+    let zero = |key: &str| matches!(summary.get(key), Some(Value::Number(n)) if n == "0");
+    if !(zero("errors") && zero("warnings")) {
+        return;
+    }
+    let ok = summary.get("ok").cloned().unwrap_or(Value::Null);
+    let legacy = json::obj(vec![("ok", ok), ("errors", json::arr(vec![])), ("warnings", json::arr(vec![]))]);
+    *summary = legacy.clone();
+    if let Some(Value::Array(content)) = member(result, "content") {
+        for item in content.iter_mut() {
+            if let Some(Value::String(text)) = member(item, "text") {
+                *text = json::write_compact(&legacy);
+            }
+        }
+    }
+}
 
 fn member<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut Value> {
     match value {
@@ -1062,12 +1111,12 @@ fn mcp_suite(python: &str, legacy: &Path, binary_mcp: &Path, diffs: &mut Diffs) 
     fold_intentional(&mut rs_resp);
     let folders = [py_dir.as_path(), rs_dir.as_path()];
     let py_norm = scrub_temp_names(&norm_mcp(&dumps_sorted(&json::arr(py_resp))), &folders);
-    let rs_norm = scrub_temp_names(&norm_mcp(&dumps_sorted(&json::arr(rs_resp))), &folders);
+    let rs_norm = fold_rust_text(&scrub_temp_names(&norm_mcp(&dumps_sorted(&json::arr(rs_resp))), &folders));
     if py_norm != rs_norm {
         diffs.add("mcp responses", &py_norm, &rs_norm);
     }
     let py_err_n = scrub_temp_names(&logical_newlines(&norm_mcp(&py_err)), &folders);
-    let rs_err_n = scrub_temp_names(&logical_newlines(&norm_mcp(&rs_err)), &folders);
+    let rs_err_n = fold_rust_text(&scrub_temp_names(&logical_newlines(&norm_mcp(&rs_err)), &folders));
     if py_err_n != rs_err_n {
         diffs.add("mcp stderr", &py_err_n, &rs_err_n);
     }

@@ -92,6 +92,19 @@ and the MCP responses, stderr log, and files. It normalises only these:
   `--version` alone prints the version (Examen's argparse rejected it).
   `tests/notes.rs`, `tests/ls_options.rs`, and `tests/mcp_agent.rs` cover
   them.
+- **Intentional differences in 1.5.0** (folded by the harness): the `log`
+  kind joins the kind lists (errors, `new -h`), and the top-level help ends
+  with a line naming `append` and `ready`; `relatum_append` and
+  `annotations` (`readOnlyHint`) are dropped from `tools/list`, and
+  `relatum_get`'s `last` and `relatum_check`'s `full`, `scope`, `offset`,
+  `limit` from the input schemas; `relatum_check`'s default summary is
+  compared as Examen's `{"ok", "errors": [], "warnings": []}` when it found
+  nothing. Not hit by the harness session, covered by
+  `tests/field_store.rs`: `.relatumignore`, `.not-notes` and dot names
+  (Examen linted dot-named files as invalid ids), `title` read as the
+  summary (a warning instead of Examen's unknown-key and missing-summary
+  errors), the change notice in MCP replies, the first `relatum_new`
+  creating the store, and `relatum ready`.
 - A tool result's JSON text is compared as data. Relatum writes it compact;
   Examen indented it. `structuredContent` is compared unchanged.
 - Relatum's MCP errors add a next step for a missing store, a scope with no

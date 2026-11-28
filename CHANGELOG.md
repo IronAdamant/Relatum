@@ -1,8 +1,58 @@
 # Changelog
 
-## Unreleased
+## 1.5.0 - 2026-11-29
 
-Fewer turns per agent. An A/B run counted every tool call as a model turn
+Fixes from a field report (a store used as a working folder for
+months, a lint answer too large to return, hand-written notes that stopped
+loading without a word, and a lane's decisions file appended to all day).
+
+- **Exclusion.** `.relatumignore` at the store root (one path per line from
+  the root, `*` within a name, a trailing `/` for folders only, `#`
+  comments, no negation) and a `.not-notes` marker file (its folder and
+  everything below is skipped). Names starting with `.` are skipped too.
+  Excluded files are invisible to every command, every MCP tool, and lint;
+  `get` says a file is excluded and `new` refuses an id under an excluded
+  folder. Exact rules: SPEC.md section 1.1.
+- **A lint answer that fits.** `relatum_check` returns a summary by default:
+  counts by problem class and by folder, two examples of each with the
+  cause, what to do about each class ("578 files have no header: if they
+  are not notes, add their folders to .relatumignore ..."), and suggested
+  `.relatumignore` lines for folders where nothing looks like a note. It
+  is at most 4000 bytes whatever the store holds (the field store's full
+  answer was 169,784 characters). `full: true` pages every line in the old
+  shape; `scope` checks one folder. CLI: `relatum check --summary` and
+  `--json`; plain `relatum check` is unchanged.
+- **A note that stops loading says so at once.** Before each MCP call the
+  server compares note files' size and time with the last call and reads
+  only the changed ones; the reply's `note_problems` names each that no
+  longer loads ("m6/x-decisions does not load: summary is missing") or
+  loads with lint errors. The first call of a session counts notes that do
+  not load, once.
+- **Lenient read.** `title` stands in for a missing `summary` (lint warns).
+  Unknown keys such as `paths` never stop a note from loading; lint still
+  reports them, and rewrites keep them.
+- **Log kind.** `kind: log` notes are a preamble and dated `## ` sections
+  with no word budget. `relatum_append` (CLI `relatum append`) adds a
+  section headed `YYYY-MM-DD HH:MMZ <heading>`; `relatum_get` with `last`
+  (CLI `get --last N`) returns only the last sections; `relatum_ls` shows a
+  log's `last_section`. A log is not a rule. New MCP group `log`.
+- **Set-up on first use.** The first `relatum_new` in a project with no
+  store creates it where `relatum_init` would and says so in
+  `created_store`.
+- **`relatum ready [--json]`**: one line with `ready`, `state` (`ready`,
+  `missing`, `damaged`), a summary with counts or the first cause, and the
+  `fix` to call. `ready` is true whenever a call works now with no set-up
+  step.
+- Under Mem-Harness (`MEM_HARNESS=1`), hints name tools with
+  `MEM_HARNESS_TOOL_PREFIX` and leave out standalone advice (MCP config,
+  `SWARMNOTES_DIR`). No hint, description or instruction names a tool that
+  is switched off. `relatum_ls`, `relatum_get` and `relatum_check` carry
+  `annotations.readOnlyHint`.
+- Tool descriptions lead with what an agent asks: `relatum_new` is "a rule
+  or decision every agent must follow, cited by id instead of pasted into
+  every brief".
+
+Also in 1.5.0: fewer turns per agent. An A/B run counted every tool call as a model turn
 that re-reads the conversation: one agent took 7 calls (4 `relatum_new`, 3
 `relatum_supersede`) to replace three api notes and add a handoff, and
 readers called `relatum_ls` then `relatum_get`.
@@ -27,14 +77,13 @@ readers called `relatum_ls` then `relatum_get`.
   body, which `get` returns whole.
 - `relatum_new` has no `required` list in its input schema, since a call
   sends one note's fields or `notes`; the missing-argument error ends
-  `, or notes.` The `tools/list` result grows from 7592 to 8654 bytes
-  (core only: 4301 to 5311).
+  `, or notes.` With the 1.5.0 changes below the `tools/list` result is 9548 bytes
+  (core only: 5079); 1.4.0 had 7592 (4301).
 - Tool descriptions, the initialize instructions, AGENTS.snippet.md, and
   the skill mention `supersedes`, `notes`, and `include_bodies`.
 - The parity harness drops the new arguments and `relatum_new`'s
   `required` list from the schema comparison, and the two new lines from
   `relatum new -h`.
-
 ## 1.4.0 - 2026-11-11
 
 Fixes from a run on a large Rust workspace.
