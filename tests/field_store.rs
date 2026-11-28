@@ -331,6 +331,16 @@ fn a_store_used_as_a_working_folder_answers_in_a_few_kilobytes() {
         r#"{"id":"m6/leverage-2/out/new","kind":"finding","summary":"s","body":"b"}"#,
     );
     assert!(is_error && text.contains("would not be a note"), "{text}");
+    // In a batch, an excluded id is caught before anything is written.
+    let (is_error, text, _) = session.call(
+        "relatum_new",
+        r#"{"notes":[{"id":"m6/part4/fine","kind":"finding","summary":"s","body":"b"},{"id":"m6/scratch-copy/x","kind":"finding","summary":"s","body":"b"}]}"#,
+    );
+    assert!(
+        is_error && text.contains("notes[1]") && text.contains("would not be a note"),
+        "{text}"
+    );
+    assert!(!dir.join(".swarmnotes/m6/part4/fine.md").exists());
     // The CLI sees the same store.
     let (code, out, _) = cli(&dir, &["check", "--summary"], &[]);
     assert_eq!(code, 0, "{out}");

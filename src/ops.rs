@@ -250,6 +250,17 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
         )
         .map_err(|err| at(index, err))?;
         let path = store::note_path(root, &item.id).map_err(|err| at(index, err))?;
+        if let Some(why) = store::excluded_id(root, &item.id) {
+            return Err(at(
+                index,
+                NoteError::new(format!(
+                    "{} would not be a note: its path is excluded ({why}). Pick an id outside the \
+                     excluded folders, or change {}",
+                    item.id,
+                    crate::exclude::IGNORE_FILE
+                )),
+            ));
+        }
         if plan.iter().any(|done| done.id == item.id) {
             return Err(at(
                 index,
