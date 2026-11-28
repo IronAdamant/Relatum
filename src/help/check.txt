@@ -1,2 +1,4 @@
 options:
   -h, --help  show this help message and exit
+  --summary   counts by problem and by folder, a few examples, and what to do
+  --json      the summary as one line of JSON (what relatum_check returns)

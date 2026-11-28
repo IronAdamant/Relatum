@@ -9,7 +9,10 @@ pub const KINDS: &[&str] = &[
     "format",
     "finding",
     "attempt",
+    "log",
 ];
+/// The kind of an append-only note of dated sections (no word budget).
+pub const LOG_KIND: &str = "log";
 pub const STATUSES: &[&str] = &["active", "draft", "superseded"];
 pub const KNOWN_KEYS: &[&str] = &[
     "kind",

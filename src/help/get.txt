@@ -3,3 +3,4 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
+  --last N    for a log, print only its last N sections

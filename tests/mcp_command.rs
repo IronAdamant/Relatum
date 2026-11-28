@@ -80,7 +80,11 @@ fn version_flag_prints_the_package_version() {
             let out = Command::new(bin).arg(flag).output().unwrap();
             assert!(out.status.success(), "{bin} {flag}");
             let text = String::from_utf8(out.stdout).unwrap().replace("\r\n", "\n");
-            assert_eq!(text, format!("{name} {}\n", env!("CARGO_PKG_VERSION")), "{bin} {flag}");
+            assert_eq!(
+                text,
+                format!("{name} {}\n", env!("CARGO_PKG_VERSION")),
+                "{bin} {flag}"
+            );
         }
     }
 }

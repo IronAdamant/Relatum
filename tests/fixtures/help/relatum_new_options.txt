@@ -1,7 +1,7 @@
 options:
   -h, --help         show this help message and exit
   --kind KIND        decision|constraint|convention|context|format|finding|att
-                     empt
+                     empt|log
   --summary SUMMARY
   --author AUTHOR
   --tags TAGS        comma-separated

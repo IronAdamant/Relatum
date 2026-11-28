@@ -20,7 +20,16 @@ fn store_with_notes(tag: &str) -> PathBuf {
     store::ensure_store(&root).unwrap();
     for i in 0..NOTES {
         let id = format!("b{}/n{i:03}", i % 7);
-        ops::add_note(&root, &id, "finding", &format!("note {i}"), "body", Some("t"), None).unwrap();
+        ops::add_note(
+            &root,
+            &id,
+            "finding",
+            &format!("note {i}"),
+            "body",
+            Some("t"),
+            None,
+        )
+        .unwrap();
     }
     root
 }
@@ -59,7 +68,10 @@ fn a_bad_note_in_a_large_store_fails_the_same_way() {
     let (errors, _) = ops::check(&root).unwrap();
     assert_eq!(
         errors,
-        vec!["b3/n999: not valid utf-8".to_string(), "b5/n998: not valid utf-8".to_string()]
+        vec![
+            "b3/n999: not valid utf-8".to_string(),
+            "b5/n998: not valid utf-8".to_string()
+        ]
     );
     let _ = fs::remove_dir_all(root.parent().unwrap());
 }

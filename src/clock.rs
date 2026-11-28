@@ -10,7 +10,11 @@ pub fn valid_date(value: &str) -> bool {
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
         return false;
     }
-    if !b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) {
+    if !b
+        .iter()
+        .enumerate()
+        .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+    {
         return false;
     }
     let y: i32 = value[0..4].parse().unwrap_or(0);
@@ -226,7 +230,8 @@ pub fn parse_since(text: &str) -> Option<i64> {
     }
     let rest = rest.strip_prefix(['T', 't', ' '])?;
     let digits2 = |field: &str| -> Option<i64> {
-        (field.len() == 2 && field.bytes().all(|c| c.is_ascii_digit())).then(|| field.parse().ok())?
+        (field.len() == 2 && field.bytes().all(|c| c.is_ascii_digit()))
+            .then(|| field.parse().ok())?
     };
     let h = digits2(rest.get(0..2)?)?;
     let mi = digits2(rest.get(3..5).filter(|_| rest.as_bytes()[2] == b':')?)?;

@@ -6,7 +6,15 @@ use crate::mcp_support::received;
 use crate::ops::{NewNote, TagsIn};
 
 /// The fields one note object may carry.
-pub const FIELDS: [&str; 7] = ["id", "kind", "summary", "body", "author", "tags", "supersedes"];
+pub const FIELDS: [&str; 7] = [
+    "id",
+    "kind",
+    "summary",
+    "body",
+    "author",
+    "tags",
+    "supersedes",
+];
 const REQUIRED: [&str; 4] = ["id", "kind", "summary", "body"];
 
 /// A note object that is not the right shape. `field` is the argument path
@@ -31,14 +39,23 @@ fn note_from_json(index: usize, item: &Value) -> Result<NewNote, ItemError> {
     let at = format!("notes[{index}]");
     let Value::Object(pairs) = item else {
         return Err(ItemError {
-            text: format!("{at} must be an object with id, kind, summary, and body, got {}", received(item)),
+            text: format!(
+                "{at} must be an object with id, kind, summary, and body, got {}",
+                received(item)
+            ),
             field: at,
             example: None,
         });
     };
-    if let Some((key, _)) = pairs.iter().find(|(key, _)| !FIELDS.contains(&key.as_str())) {
+    if let Some((key, _)) = pairs
+        .iter()
+        .find(|(key, _)| !FIELDS.contains(&key.as_str()))
+    {
         return Err(ItemError {
-            text: format!("{at} has unknown field {key}; a note takes {}", FIELDS.join(", ")),
+            text: format!(
+                "{at} has unknown field {key}; a note takes {}",
+                FIELDS.join(", ")
+            ),
             field: format!("{at}.{key}"),
             example: None,
         });
@@ -50,7 +67,10 @@ fn note_from_json(index: usize, item: &Value) -> Result<NewNote, ItemError> {
         .collect();
     if !missing.is_empty() {
         return Err(ItemError {
-            text: format!("{at} is missing {}; each note needs id, kind, summary, and body", missing.join(", ")),
+            text: format!(
+                "{at} is missing {}; each note needs id, kind, summary, and body",
+                missing.join(", ")
+            ),
             field: at,
             example: None,
         });
@@ -82,7 +102,14 @@ fn note_from_json(index: usize, item: &Value) -> Result<NewNote, ItemError> {
             for tag in items {
                 match tag {
                     Value::String(text) => out.push(text.clone()),
-                    _ => return Err(wrong("tags", "a list of strings", "[\"net\"]", get("tags").unwrap_or(&Value::Null))),
+                    _ => {
+                        return Err(wrong(
+                            "tags",
+                            "a list of strings",
+                            "[\"net\"]",
+                            get("tags").unwrap_or(&Value::Null),
+                        ))
+                    }
                 }
             }
             Some(TagsIn::List(out))

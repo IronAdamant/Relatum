@@ -38,7 +38,10 @@ impl Cmd {
 
     fn command(&self, cwd: &Path, env: &[(String, String)]) -> Command {
         let mut cmd = Command::new(&self.0[0]);
-        cmd.args(&self.0[1..]).current_dir(cwd).env_clear().envs(env.iter().cloned());
+        cmd.args(&self.0[1..])
+            .current_dir(cwd)
+            .env_clear()
+            .envs(env.iter().cloned());
         cmd
     }
 
@@ -133,18 +136,30 @@ fn mcp_round(cmd: &Cmd, cwd: &Path, env: &[(String, String)], tool: &str) -> f64
     let mut stdin = child.stdin.take().expect("stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
     let mut send = |line: &str, expect: bool| {
-        stdin.write_all(line.as_bytes()).unwrap_or_else(|err| fail(&err.to_string()));
-        stdin.write_all(b"\n").unwrap_or_else(|err| fail(&err.to_string()));
+        stdin
+            .write_all(line.as_bytes())
+            .unwrap_or_else(|err| fail(&err.to_string()));
+        stdin
+            .write_all(b"\n")
+            .unwrap_or_else(|err| fail(&err.to_string()));
         stdin.flush().unwrap_or_else(|err| fail(&err.to_string()));
         if expect {
             let mut reply = String::new();
             let _ = reader.read_line(&mut reply);
         }
     };
-    send(r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "b", "version": "0"}}}"#, true);
-    send(r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#, false);
     send(
-        &format!(r#"{{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {{"name": "{tool}", "arguments": {{"scope": "b0"}}}}}}"#),
+        r#"{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "b", "version": "0"}}}"#,
+        true,
+    );
+    send(
+        r#"{"jsonrpc": "2.0", "method": "notifications/initialized"}"#,
+        false,
+    );
+    send(
+        &format!(
+            r#"{{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {{"name": "{tool}", "arguments": {{"scope": "b0"}}}}}}"#
+        ),
         true,
     );
     let _ = child.kill();
@@ -327,7 +342,10 @@ impl Bench {
 
     fn print_last(&self) {
         let row = self.rows.last().expect("row");
-        println!("{}: python {:.1} rust {:.1} {}", row.name, row.py, row.rs, row.unit);
+        println!(
+            "{}: python {:.1} rust {:.1} {}",
+            row.name, row.py, row.rs, row.unit
+        );
     }
 
     fn add(&mut self, name: &str, args: &[&str], cwd: &Path, runs: usize) {
@@ -356,12 +374,20 @@ impl Bench {
                 let start = Instant::now();
                 let code = run_quiet(&cmd, dir, &self.env);
                 if code != 0 {
-                    fail(&format!("Command {} returned non-zero exit status {code}.", cmd.repr()));
+                    fail(&format!(
+                        "Command {} returned non-zero exit status {code}.",
+                        cmd.repr()
+                    ));
                 }
                 bucket.push(ms_since(start));
             }
         }
-        self.push(label, median(&py_samples[1..]), median(&rs_samples[1..]), "ms");
+        self.push(
+            label,
+            median(&py_samples[1..]),
+            median(&rs_samples[1..]),
+            "ms",
+        );
         self.print_last();
     }
 
@@ -376,7 +402,11 @@ impl Bench {
                 let start = Instant::now();
                 run_quiet(&cmd, cwd, &self.env);
                 if i > 0 {
-                    let bucket = if side == 0 { &mut py_samples } else { &mut rs_samples };
+                    let bucket = if side == 0 {
+                        &mut py_samples
+                    } else {
+                        &mut rs_samples
+                    };
                     bucket.push(ms_since(start));
                 }
             }
@@ -399,7 +429,18 @@ impl Bench {
             let extra = format!("extra/e{i}");
             let old = format!("b0/n{i}");
             let args: Vec<&str> = if kind == "new" {
-                vec!["new", &extra, "--kind", "finding", "--summary", "s", "--body", "b", "--author", "bench"]
+                vec![
+                    "new",
+                    &extra,
+                    "--kind",
+                    "finding",
+                    "--summary",
+                    "s",
+                    "--body",
+                    "b",
+                    "--author",
+                    "bench",
+                ]
             } else {
                 vec!["supersede", &old, "live"]
             };
@@ -426,13 +467,22 @@ impl Bench {
                     ));
                 }
                 if i > 0 {
-                    let bucket = if side == 0 { &mut py_samples } else { &mut rs_samples };
+                    let bucket = if side == 0 {
+                        &mut py_samples
+                    } else {
+                        &mut rs_samples
+                    };
                     bucket.push(ms_since(start));
                 }
             }
         }
         // The first run is already skipped above; the old script dropped one more.
-        self.push(label, median(&py_samples[1..]), median(&rs_samples[1..]), "ms");
+        self.push(
+            label,
+            median(&py_samples[1..]),
+            median(&rs_samples[1..]),
+            "ms",
+        );
         self.print_last();
     }
 }
@@ -497,7 +547,10 @@ fn main() {
         .unwrap_or_else(|_| path_str(&legacy_dir)),
         _ => path_str(&legacy_dir),
     };
-    let mcp_env = with_env(&[("PYTHONPATH", python_path), ("SWARMNOTES_DIR", store.clone())]);
+    let mcp_env = with_env(&[
+        ("PYTHONPATH", python_path),
+        ("SWARMNOTES_DIR", store.clone()),
+    ]);
     let rs_env = with_env(&[("SWARMNOTES_DIR", store)]);
     let rs_mcp = Cmd(vec![path_str(&rust_mcp)]);
     let (mut py_samples, mut rs_samples) = (Vec::new(), Vec::new());
@@ -512,7 +565,11 @@ fn main() {
         for (cmd, menv, tool, side) in order {
             let elapsed = mcp_round(cmd, &small, menv, tool);
             if i > 0 {
-                let bucket = if side == 0 { &mut py_samples } else { &mut rs_samples };
+                let bucket = if side == 0 {
+                    &mut py_samples
+                } else {
+                    &mut rs_samples
+                };
                 bucket.push(elapsed);
             }
         }
@@ -538,22 +595,40 @@ fn main() {
 
     let py_check = bench.py.with(&["check"]);
     let rs_check = bench.rust.with(&["check"]);
-    let py_rss: Vec<f64> = (0..RUNS_MEMORY).map(|_| rss_kb(&py_check, &big, &env) as f64).collect();
-    let rs_rss: Vec<f64> = (0..RUNS_MEMORY).map(|_| rss_kb(&rs_check, &big, &env) as f64).collect();
-    bench.push("memory check big (RSS)", median(&py_rss), median(&rs_rss), "KB");
+    let py_rss: Vec<f64> = (0..RUNS_MEMORY)
+        .map(|_| rss_kb(&py_check, &big, &env) as f64)
+        .collect();
+    let rs_rss: Vec<f64> = (0..RUNS_MEMORY)
+        .map(|_| rss_kb(&rs_check, &big, &env) as f64)
+        .collect();
+    bench.push(
+        "memory check big (RSS)",
+        median(&py_rss),
+        median(&rs_rss),
+        "KB",
+    );
     let row = bench.rows.last().expect("row");
     println!("memory: python {:.0} rust {:.0} KB", row.py, row.rs);
 
-    println!("\n| Row | Python 0.3.0 | Relatum {} |", env!("CARGO_PKG_VERSION"));
+    println!(
+        "\n| Row | Python 0.3.0 | Relatum {} |",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("|---|---:|---:|");
     let mut slower = Vec::new();
     for row in &bench.rows {
         if row.unit == "KB" {
-            println!("| {} | {:.0} {} | {:.0} {} |", row.name, row.py, row.unit, row.rs, row.unit);
+            println!(
+                "| {} | {:.0} {} | {:.0} {} |",
+                row.name, row.py, row.unit, row.rs, row.unit
+            );
         } else {
-            println!("| {} | {:.1} {} | {:.1} {} |", row.name, row.py, row.unit, row.rs, row.unit);
+            println!(
+                "| {} | {:.1} {} | {:.1} {} |",
+                row.name, row.py, row.unit, row.rs, row.unit
+            );
         }
-        if !(row.rs < row.py) {
+        if row.rs.partial_cmp(&row.py) != Some(std::cmp::Ordering::Less) {
             slower.push(row.name.clone());
         }
     }

@@ -87,22 +87,70 @@ fn init_custom_path() {
 fn new_get_tags_and_refuse_overwrite() {
     let _scratch = Scratch::new();
     _scratch.init();
-    assert_eq!(run(&["new", "net/retry", "--kind", "decision", "--summary", "backoff", "--body", "use jitter"]).0, 0);
+    assert_eq!(
+        run(&[
+            "new",
+            "net/retry",
+            "--kind",
+            "decision",
+            "--summary",
+            "backoff",
+            "--body",
+            "use jitter"
+        ])
+        .0,
+        0
+    );
     let (code, out, _) = run(&["get", "net/retry"]);
     assert_eq!(code, 0);
     assert!(out.contains("## net/retry (decision) \u{2014} backoff"));
     assert!(out.contains("use jitter"));
-    let (code, _, err) = run(&["new", "a", "--kind", "decision", "--summary", "s", "--body", "b"]);
+    let (code, _, err) = run(&[
+        "new",
+        "a",
+        "--kind",
+        "decision",
+        "--summary",
+        "s",
+        "--body",
+        "b",
+    ]);
     assert_eq!(code, 0, "{err}");
-    let (code, _, err) = run(&["new", "a", "--kind", "decision", "--summary", "s", "--body", "other"]);
+    let (code, _, err) = run(&[
+        "new",
+        "a",
+        "--kind",
+        "decision",
+        "--summary",
+        "s",
+        "--body",
+        "other",
+    ]);
     assert_eq!(code, 1);
     assert!(err.contains("already exists"));
     assert!(note_text("a").contains("\nb\n"));
-    assert_eq!(run(&["new", "t", "--kind", "finding", "--summary", "s", "--body", "b", "--tags", "net, http"]).0, 0);
+    assert_eq!(
+        run(&[
+            "new",
+            "t",
+            "--kind",
+            "finding",
+            "--summary",
+            "s",
+            "--body",
+            "b",
+            "--tags",
+            "net, http"
+        ])
+        .0,
+        0
+    );
     let root = relatum::store::find_root().unwrap();
     let note = relatum::store::load(&root, "t").unwrap();
     match note.get("tags") {
-        Some(relatum::meta::MetaVal::List(tags)) => assert_eq!(tags, &vec!["net".to_string(), "http".to_string()]),
+        Some(relatum::meta::MetaVal::List(tags)) => {
+            assert_eq!(tags, &vec!["net".to_string(), "http".to_string()])
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -111,8 +159,30 @@ fn new_get_tags_and_refuse_overwrite() {
 fn new_validates_and_reads_stdin() {
     let _scratch = Scratch::new();
     _scratch.init();
-    assert!(run(&["new", "Bad/ID", "--kind", "decision", "--summary", "s", "--body", "b"]).2.contains("invalid note id"));
-    assert!(run(&["new", "x", "--kind", "nope", "--summary", "s", "--body", "b"]).2.contains("kind must be"));
+    assert!(run(&[
+        "new",
+        "Bad/ID",
+        "--kind",
+        "decision",
+        "--summary",
+        "s",
+        "--body",
+        "b"
+    ])
+    .2
+    .contains("invalid note id"));
+    assert!(run(&[
+        "new",
+        "x",
+        "--kind",
+        "nope",
+        "--summary",
+        "s",
+        "--body",
+        "b"
+    ])
+    .2
+    .contains("kind must be"));
     // On a large Rust workspace, summaries of 101-200 characters cost
     // lanes retries under 1.3.0.
     let long = "y".repeat(201);
@@ -120,22 +190,99 @@ fn new_validates_and_reads_stdin() {
         run(&["new", "x", "--kind", "decision", "--summary", &long, "--body", "b"]).2,
         "relatum: summary is 201 characters; the limit is 200. Shorten it and put the detail in the body\n"
     );
-    assert!(run(&["new", "x", "--kind", "decision", "--summary", "one\ntwo", "--body", "b"]).2.contains("summary must be one line"));
+    assert!(run(&[
+        "new",
+        "x",
+        "--kind",
+        "decision",
+        "--summary",
+        "one\ntwo",
+        "--body",
+        "b"
+    ])
+    .2
+    .contains("summary must be one line"));
     let most = "y".repeat(200);
-    let (code, _, err) = run(&["new", "fits", "--kind", "decision", "--summary", &most, "--body", "b", "--author", "p"]);
+    let (code, _, err) = run(&[
+        "new",
+        "fits",
+        "--kind",
+        "decision",
+        "--summary",
+        &most,
+        "--body",
+        "b",
+        "--author",
+        "p",
+    ]);
     assert_eq!(code, 0, "{err}");
     let (code, out, _) = run(&["check"]);
     assert_eq!(code, 0, "{out}");
-    assert!(run(&["new", "x", "--kind", "decision", "--summary", "   ", "--body", "b"]).2.contains("missing summary"));
-    assert!(run(&["new", "x", "--kind", "decision", "--summary", "s", "--body", "b", "--tags", "Nope"]).2.contains("invalid tags"));
-    let (code, _, err) = run(&["new", "e", "--kind", "decision", "--summary", "s", "--body", "  \n"]);
+    assert!(run(&[
+        "new",
+        "x",
+        "--kind",
+        "decision",
+        "--summary",
+        "   ",
+        "--body",
+        "b"
+    ])
+    .2
+    .contains("missing summary"));
+    assert!(run(&[
+        "new",
+        "x",
+        "--kind",
+        "decision",
+        "--summary",
+        "s",
+        "--body",
+        "b",
+        "--tags",
+        "Nope"
+    ])
+    .2
+    .contains("invalid tags"));
+    let (code, _, err) = run(&[
+        "new",
+        "e",
+        "--kind",
+        "decision",
+        "--summary",
+        "s",
+        "--body",
+        "  \n",
+    ]);
     assert_eq!(code, 1);
     assert!(err.contains("empty body"));
     assert!(!Path::new(".swarmnotes/e.md").exists());
-    let (code, _, err) = run_in(&["new", "piped", "--kind", "context", "--summary", "from stdin"], "piped body\n", false);
+    let (code, _, err) = run_in(
+        &[
+            "new",
+            "piped",
+            "--kind",
+            "context",
+            "--summary",
+            "from stdin",
+        ],
+        "piped body\n",
+        false,
+    );
     assert_eq!(code, 0, "{err}");
     assert!(note_text("piped").contains("piped body"));
-    let (code, _, err) = run(&["new", "s", "--kind", "decision", "--summary", "  hello  ", "--body", "b", "--author", "parent"]);
+    let (code, _, err) = run(&[
+        "new",
+        "s",
+        "--kind",
+        "decision",
+        "--summary",
+        "  hello  ",
+        "--body",
+        "b",
+        "--author",
+        "parent",
+    ]);
     assert_eq!(code, 0, "{err}");
     let note = relatum::store::load(&relatum::store::find_root().unwrap(), "s").unwrap();
     assert_eq!(note.get_str("summary"), Some("hello"));
@@ -148,9 +295,52 @@ fn new_validates_and_reads_stdin() {
 fn ls_filters_and_draft_mark() {
     let _scratch = Scratch::new();
     _scratch.init();
-    assert_eq!(run(&["new", "net/a", "--kind", "decision", "--summary", "s", "--body", "b", "--tags", "net"]).0, 0);
-    assert_eq!(run(&["new", "net/client/b", "--kind", "finding", "--summary", "s", "--body", "b", "--tags", "http"]).0, 0);
-    assert_eq!(run(&["new", "ui/c", "--kind", "decision", "--summary", "s", "--body", "b"]).0, 0);
+    assert_eq!(
+        run(&[
+            "new",
+            "net/a",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "b",
+            "--tags",
+            "net"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        run(&[
+            "new",
+            "net/client/b",
+            "--kind",
+            "finding",
+            "--summary",
+            "s",
+            "--body",
+            "b",
+            "--tags",
+            "http"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        run(&[
+            "new",
+            "ui/c",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "b"
+        ])
+        .0,
+        0
+    );
     let (_, out, _) = run(&["ls", "net"]);
     assert!(out.contains("net/a"));
     assert!(out.contains("net/client/b"));
@@ -164,12 +354,33 @@ fn ls_filters_and_draft_mark() {
     let root = relatum::store::find_root().unwrap();
     let mut note = relatum::store::load(&root, "net/a").unwrap();
     note.set("status", relatum::meta::MetaVal::Str("draft".into()));
-    relatum::meta::write_note_file(&relatum::store::note_path(&root, "net/a").unwrap(), &relatum::meta::render(&note)).unwrap();
+    relatum::meta::write_note_file(
+        &relatum::store::note_path(&root, "net/a").unwrap(),
+        &relatum::meta::render(&note),
+    )
+    .unwrap();
     // draft was set on net/a, but the python test writes a separate note `d`.
-    assert_eq!(run(&["new", "d", "--kind", "context", "--summary", "draft note", "--body", "body"]).0, 0);
+    assert_eq!(
+        run(&[
+            "new",
+            "d",
+            "--kind",
+            "context",
+            "--summary",
+            "draft note",
+            "--body",
+            "body"
+        ])
+        .0,
+        0
+    );
     let mut note = relatum::store::load(&root, "d").unwrap();
     note.set("status", relatum::meta::MetaVal::Str("draft".into()));
-    relatum::meta::write_note_file(&relatum::store::note_path(&root, "d").unwrap(), &relatum::meta::render(&note)).unwrap();
+    relatum::meta::write_note_file(
+        &relatum::store::note_path(&root, "d").unwrap(),
+        &relatum::meta::render(&note),
+    )
+    .unwrap();
     assert!(run(&["ls"]).1.contains("[draft]"));
 }
 
@@ -177,8 +388,34 @@ fn ls_filters_and_draft_mark() {
 fn supersede_hides_follows_and_rejects_cycles() {
     let _scratch = Scratch::new();
     _scratch.init();
-    assert_eq!(run(&["new", "old", "--kind", "decision", "--summary", "s", "--body", "old body"]).0, 0);
-    assert_eq!(run(&["new", "new", "--kind", "decision", "--summary", "s", "--body", "new body"]).0, 0);
+    assert_eq!(
+        run(&[
+            "new",
+            "old",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "old body"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        run(&[
+            "new",
+            "new",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "new body"
+        ])
+        .0,
+        0
+    );
     assert_eq!(run(&["supersede", "old", "new"]).0, 0);
     let (_, out, _) = run(&["ls"]);
     assert!(!out.contains("old "));
@@ -187,9 +424,48 @@ fn supersede_hides_follows_and_rejects_cycles() {
     assert!(out.contains("new body") && !out.contains("old body"));
     assert!(out.contains("superseded: old -> new"));
 
-    assert_eq!(run(&["new", "a", "--kind", "decision", "--summary", "s", "--body", "body-a"]).0, 0);
-    assert_eq!(run(&["new", "b", "--kind", "decision", "--summary", "s", "--body", "body-b"]).0, 0);
-    assert_eq!(run(&["new", "c", "--kind", "decision", "--summary", "s", "--body", "body-c"]).0, 0);
+    assert_eq!(
+        run(&[
+            "new",
+            "a",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "body-a"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        run(&[
+            "new",
+            "b",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "body-b"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        run(&[
+            "new",
+            "c",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "body-c"
+        ])
+        .0,
+        0
+    );
     assert_eq!(run(&["supersede", "b", "c"]).0, 0);
     assert_eq!(run(&["supersede", "a", "b"]).0, 0);
     let (code, out, err) = run(&["get", "a"]);
@@ -215,12 +491,38 @@ fn supersede_hides_follows_and_rejects_cycles() {
 fn get_reports_a_missing_id_and_separates_notes() {
     let _scratch = Scratch::new();
     _scratch.init();
-    assert_eq!(run(&["new", "a", "--kind", "decision", "--summary", "s", "--body", "a body"]).0, 0);
+    assert_eq!(
+        run(&[
+            "new",
+            "a",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "a body"
+        ])
+        .0,
+        0
+    );
     let (code, out, err) = run(&["get", "missing", "a"]);
     assert_eq!(code, 1);
     assert!(out.contains("a body"));
     assert!(err.contains("no such note: missing"));
-    assert_eq!(run(&["new", "b", "--kind", "decision", "--summary", "s", "--body", "beta"]).0, 0);
+    assert_eq!(
+        run(&[
+            "new",
+            "b",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "beta"
+        ])
+        .0,
+        0
+    );
     let (code, out, err) = run(&["get", "a", "b"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.find("a body").unwrap() < out.find("beta").unwrap());
@@ -234,9 +536,30 @@ fn check_flags_the_python_suite() {
         scratch.init();
         let root = Path::new(".swarmnotes");
         fs::write(root.join("nofm.md"), "just text\n").unwrap();
-        fs::write(root.join("cyc1.md"), "---\nkind: decision\nsummary: s\nstatus: superseded\nsuperseded_by: cyc2\n---\n\nb\n").unwrap();
-        fs::write(root.join("cyc2.md"), "---\nkind: decision\nsummary: s\nstatus: superseded\nsuperseded_by: cyc1\n---\n\nb\n").unwrap();
-        assert_eq!(run(&["new", "long", "--kind", "decision", "--summary", "s", "--body", &"word ".repeat(400)]).0, 0);
+        fs::write(
+            root.join("cyc1.md"),
+            "---\nkind: decision\nsummary: s\nstatus: superseded\nsuperseded_by: cyc2\n---\n\nb\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("cyc2.md"),
+            "---\nkind: decision\nsummary: s\nstatus: superseded\nsuperseded_by: cyc1\n---\n\nb\n",
+        )
+        .unwrap();
+        assert_eq!(
+            run(&[
+                "new",
+                "long",
+                "--kind",
+                "decision",
+                "--summary",
+                "s",
+                "--body",
+                &"word ".repeat(400)
+            ])
+            .0,
+            0
+        );
         let (code, out, _) = run(&["check"]);
         assert_eq!(code, 1);
         assert!(out.contains("nofm: missing frontmatter"));
@@ -245,8 +568,38 @@ fn check_flags_the_python_suite() {
     }
     let scratch = Scratch::new();
     scratch.init();
-    assert_eq!(run(&["new", "edge", "--kind", "decision", "--summary", "s", "--body", &"word ".repeat(300), "--author", "p"]).0, 0);
-    assert_eq!(run(&["new", "long", "--kind", "decision", "--summary", "s", "--body", &"word ".repeat(301), "--author", "p"]).0, 0);
+    assert_eq!(
+        run(&[
+            "new",
+            "edge",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            &"word ".repeat(300),
+            "--author",
+            "p"
+        ])
+        .0,
+        0
+    );
+    assert_eq!(
+        run(&[
+            "new",
+            "long",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            &"word ".repeat(301),
+            "--author",
+            "p"
+        ])
+        .0,
+        0
+    );
     let (code, out, _) = run(&["check"]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("long: body is 301 words"));
@@ -259,7 +612,11 @@ fn check_structural_and_chain_errors() {
     let _scratch = Scratch::new();
     _scratch.init();
     let root = Path::new(".swarmnotes");
-    fs::write(root.join("empty.md"), "---\nkind: decision\nsummary: s\nauthor: p\nupdated: 2026-10-02\n---\n\n").unwrap();
+    fs::write(
+        root.join("empty.md"),
+        "---\nkind: decision\nsummary: s\nauthor: p\nupdated: 2026-10-02\n---\n\n",
+    )
+    .unwrap();
     fs::write(root.join("bad.md"), "---\nkind: decision\nsummary: s\nauthor: p\nstatus: stale\nupdated: 2026-13-40\n---\n\nbody\n").unwrap();
     fs::write(root.join("open.md"), "---\nkind: decision\nsummary: s\n").unwrap();
     fs::write(root.join("bin.md"), [0xff, 0xfe]).unwrap();
@@ -294,16 +651,36 @@ fn supersede_hop_limit() {
     let last = relatum::grammar::MAX_SUPERSEDE_HOPS;
     for i in 0..=last {
         let mut fields = vec![
-            ("kind".into(), relatum::meta::MetaVal::Str("decision".into())),
+            (
+                "kind".into(),
+                relatum::meta::MetaVal::Str("decision".into()),
+            ),
             ("summary".into(), relatum::meta::MetaVal::Str("s".into())),
             ("author".into(), relatum::meta::MetaVal::Str("p".into())),
-            ("updated".into(), relatum::meta::MetaVal::Str("2026-10-02".into())),
+            (
+                "updated".into(),
+                relatum::meta::MetaVal::Str("2026-10-02".into()),
+            ),
         ];
         if i < last {
-            fields.push(("status".into(), relatum::meta::MetaVal::Str("superseded".into())));
-            fields.push(("superseded_by".into(), relatum::meta::MetaVal::Str(format!("h{}", i + 1))));
+            fields.push((
+                "status".into(),
+                relatum::meta::MetaVal::Str("superseded".into()),
+            ));
+            fields.push((
+                "superseded_by".into(),
+                relatum::meta::MetaVal::Str(format!("h{}", i + 1)),
+            ));
         }
-        relatum::store::create(&root, &format!("h{i}"), &relatum::meta::Note { fields, body: "body".into() }).unwrap();
+        relatum::store::create(
+            &root,
+            &format!("h{i}"),
+            &relatum::meta::Note {
+                fields,
+                body: "body".into(),
+            },
+        )
+        .unwrap();
     }
     let (code, out, _) = run(&["check"]);
     assert_eq!(code, 1);
@@ -317,7 +694,20 @@ fn swarmnotes_dir_and_subdirectory_lookup() {
     let other = scratch.dir.join("elsewhere");
     fs::create_dir(&other).unwrap();
     std::env::set_var("SWARMNOTES_DIR", &other);
-    assert_eq!(run(&["new", "x", "--kind", "decision", "--summary", "s", "--body", "b"]).0, 0);
+    assert_eq!(
+        run(&[
+            "new",
+            "x",
+            "--kind",
+            "decision",
+            "--summary",
+            "s",
+            "--body",
+            "b"
+        ])
+        .0,
+        0
+    );
     assert!(other.join("x.md").is_file());
     assert!(!Path::new(".swarmnotes/x.md").exists());
     std::env::set_var("SWARMNOTES_DIR", scratch.dir.join("nope"));
@@ -337,12 +727,18 @@ fn swarmnotes_dir_and_subdirectory_lookup() {
 #[test]
 fn prog_name_alias_and_example_store() {
     assert_eq!(relatum::prog::prog_name("swarmnotes"), "swarmnotes");
-    assert_eq!(relatum::prog::prog_name("/usr/local/bin/relatum"), "relatum");
+    assert_eq!(
+        relatum::prog::prog_name("/usr/local/bin/relatum"),
+        "relatum"
+    );
     assert_eq!(relatum::prog::prog_name("relatum-mcp"), "relatum");
     assert_eq!(relatum::prog::prog_name("examen.py"), "relatum");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/retry-swarm/.swarmnotes");
     let (errors, warnings) = relatum::ops::check(&root).unwrap();
-    assert_eq!((errors, warnings), (Vec::<String>::new(), Vec::<String>::new()));
+    assert_eq!(
+        (errors, warnings),
+        (Vec::<String>::new(), Vec::<String>::new())
+    );
 }
 
 #[test]
@@ -363,7 +759,13 @@ fn skill_matches_agents_snippet_and_readme_names_the_rename_once() {
     let snippet = fs::read_to_string(root.join("AGENTS.snippet.md")).unwrap();
     let note = relatum::meta::parse(&skill);
     assert_eq!(note.body, snippet);
-    for line in ["Task:", "Read first:", "Your scope:", "Done when:", "relatum_get"] {
+    for line in [
+        "Task:",
+        "Read first:",
+        "Your scope:",
+        "Done when:",
+        "relatum_get",
+    ] {
         assert!(snippet.contains(line), "{line}");
     }
     let readme = fs::read_to_string(root.join("README.md")).unwrap();
@@ -391,16 +793,35 @@ fn package_name_is_the_only_rename_point_and_has_no_crates() {
     assert!(cargo.contains("publish = false"));
     assert!(cargo.contains("name = \"relatum-mcp\""));
     assert!(cargo.contains("name = \"swarmnotes\""));
-    let deps = cargo.split("[dependencies]").nth(1).unwrap().split('[').next().unwrap();
-    assert!(!deps.lines().any(|line| line.contains('=') && !line.trim().starts_with('#')));
-    let dev = cargo.split("[dev-dependencies]").nth(1).unwrap().split('[').next().unwrap();
-    assert!(!dev.lines().any(|line| line.contains('=') && !line.trim().starts_with('#')));
+    let deps = cargo
+        .split("[dependencies]")
+        .nth(1)
+        .unwrap()
+        .split('[')
+        .next()
+        .unwrap();
+    assert!(!deps
+        .lines()
+        .any(|line| line.contains('=') && !line.trim().starts_with('#')));
+    let dev = cargo
+        .split("[dev-dependencies]")
+        .nth(1)
+        .unwrap()
+        .split('[')
+        .next()
+        .unwrap();
+    assert!(!dev
+        .lines()
+        .any(|line| line.contains('=') && !line.trim().starts_with('#')));
     assert_eq!(relatum::NAME, "relatum");
     assert_eq!(relatum::VERSION, env!("CARGO_PKG_VERSION"));
     let server = include_str!("../server.json");
     let npm = include_str!("../npm/relatum/package.json");
     let pinned = format!("\"version\": \"{}\"", relatum::VERSION);
-    assert!(server.contains(&pinned) && npm.contains(&pinned), "server.json and npm/relatum must carry the crate version");
+    assert!(
+        server.contains(&pinned) && npm.contains(&pinned),
+        "server.json and npm/relatum must carry the crate version"
+    );
     for path in ["src"] {
         for file in rust_files(Path::new(env!("CARGO_MANIFEST_DIR")).join(path)) {
             let text = fs::read_to_string(&file).unwrap();

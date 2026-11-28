@@ -4,38 +4,58 @@ use crate::grammar::SUMMARY_MAX;
 use crate::json::{self, Value};
 use crate::prog;
 
-pub fn instructions() -> String {
+pub fn instructions(on: &dyn Fn(&str) -> bool) -> String {
+    let init = if on("init") {
+        format!(
+            "\n{init} creates an empty store; the first {new} also creates one.",
+            init = prog::shown("init"),
+            new = prog::shown("new")
+        )
+    } else {
+        format!(
+            "\nThe first {new} creates the store.",
+            new = prog::shown("new")
+        )
+    };
+    let env = if prog::behind_harness() {
+        String::new()
+    } else {
+        "\nIf the working directory is not the project, the host must set\nSWARMNOTES_DIR to the .swarmnotes path."
+            .to_string()
+    };
     format!(
         "\
-{name_title} stores pass-by-reference notes as markdown files under .swarmnotes/.
-Do not rename that directory. A note ID is its path without .md.
-
-When you spawn subagents, write each shared fact once and send a brief:
+{name_title} keeps notes every agent can cite by id: rules and decisions,
+handoffs, findings. They are markdown files under .swarmnotes/; an id is the
+path without .md. A brief names ids instead of pasting text:
 
 Task: <what to do>
 Read first: <note IDs>
 Your scope: <directory under .swarmnotes/>
 Done when: <checkable end condition>
 
-Use these tools. They read and write the same files as the {name} CLI.
 {get} follows superseded_by. {ls} hides superseded notes unless
-include_superseded is true. If the working directory is not the project,
-the host must set SWARMNOTES_DIR to the .swarmnotes path.
-{init} creates a store only in the current working directory or at
-SWARMNOTES_DIR.
+include_superseded is true.{init}{env}
 {when}",
         name_title = title_name(),
-        name = prog::NAME,
-        get = prog::tool("get"),
-        ls = prog::tool("ls"),
-        init = prog::tool("init"),
-        when = when_to_use(),
+        get = prog::shown("get"),
+        ls = prog::shown("ls"),
+        when = when_to_use(on),
     )
 }
 
 /// The paragraph of the instructions that says when notes beat grep or
-/// asking (1.4.0; Examen had none). Lines wrap after the tool names expand.
-pub fn when_to_use() -> String {
+/// asking (1.4.0; Examen had none).
+pub fn when_to_use(on: &dyn Fn(&str) -> bool) -> String {
+    let log = if on("append") {
+        format!(
+            "\nA running record (a lane's decisions, appended all day) is a kind: log note:\n{append} adds a dated section, {get} with last: 2 reads the end.",
+            append = prog::shown("append"),
+            get = prog::shown("get"),
+        )
+    } else {
+        String::new()
+    };
     format!(
         "\
 Reach for notes before grep or asking another agent. After a context
@@ -43,11 +63,11 @@ refresh, {ls} your scope with include_bodies, or {get} your
 handoff note. Before you stop, write one ({new}; supersedes
 replaces the last). Put what other agents call in an api note (e.g.
 <scope>/api); read theirs the same way. One {new} call with notes
-writes several notes.
+writes several notes.{log}
 ",
-        ls = prog::tool("ls"),
-        get = prog::tool("get"),
-        new = prog::tool("new"),
+        ls = prog::shown("ls"),
+        get = prog::shown("get"),
+        new = prog::shown("new"),
     )
 }
 
@@ -59,55 +79,97 @@ fn title_name() -> String {
     }
 }
 
-pub fn tools() -> Value {
-    let supersede = format!(
-        "\
-Mark old as replaced by new, e.g. a fresh handoff or api note replacing the\n\
-last one. Write new with {new} first; it must exist and resolve to a live note.\n\
-{new} with supersedes does both in one call.\n\
-\n\
-Later {get} calls on old follow the chain (include_superseded also returns\n\
-old's body). {ls} hides old unless include_superseded is true.\n",
-        new = prog::tool("new"),
-        get = prog::tool("get"),
-        ls = prog::tool("ls"),
-    );
+/// The tool list. `on` says which tools are on in this session, so no
+/// description points at a tool that is off.
+pub fn tools(on: &dyn Fn(&str) -> bool) -> Value {
+    let named = |suffix: &str| on(suffix).then(|| prog::shown(suffix));
+    let (new_tool, get_tool) = (prog::shown("new"), prog::shown("get"));
     let new = format!(
         "\
-Create a note. Write one for any fact more than one agent needs, so briefs\n\
-and reports cite its id instead of pasting it: a handoff before your context\n\
-runs out or your work ends (state, open items, gotchas), an api note when\n\
-other agents will call your code, a finding or attempt from your work.\n\
+Write a rule or decision every agent must follow, cited by id instead of\n\
+pasted into every brief; or a handoff, an api note, a finding, a failed attempt.\n\
 \n\
-Fails if the id already exists; never overwrites. To replace a note, set\n\
-supersedes to its id: the old note is marked superseded in the same call.\n\
-kind is decision, constraint, convention, context, format, finding, or\n\
-attempt. summary is one line, at most {max} characters. body is the fact\n\
-(keep it under ~300 words). tags is a list of slugs. notes writes several\n\
-notes in one call.\n",
+kind: decision, constraint or convention (rules), context, format, finding,\n\
+attempt, or log (a running record{append}).\n\
+summary: one line, at most {max} characters. body: the fact, under ~300 words.\n\
+Fails if the id exists; supersedes (an id) replaces that note in the same call.\n\
+notes writes several notes in one call. The first note creates the store.\n",
+        append = named("append")
+            .map(|append| format!(" you add to with {append}"))
+            .unwrap_or_default(),
         max = SUMMARY_MAX,
     );
+    let edit_head = "\
+Fix a note you wrote, in place: new summary, body or tags; updated becomes\n\
+today. Only the note's author may edit it.";
+    let edit = match named("supersede") {
+        Some(supersede) => format!(
+            "{edit_head} To replace a note, or change\nsomeone else's, write a new note and call {supersede} with old set to it.\n"
+        ),
+        None => format!("{edit_head}\n"),
+    };
+    let supersede = format!(
+        "\
+Replace a note: mark old as replaced by new (a fresh handoff or api note, a\n\
+changed decision). Write new with {new_tool} first ({new_tool} with supersedes\n\
+does both). Later reads of old follow to new; listings hide old unless\n\
+include_superseded.\n"
+    );
+    let get = "\
+Read notes by id: the ones a brief lists under Read first, your handoff after\n\
+a context refresh, another agent's api note. Follows superseded_by to the live\n\
+note. For a log, last: 2 returns only its last two sections (sections is the\n\
+count). Returns notes, and errors for ids that failed.\n";
+    let ls = format!(
+        "\
+What notes exist: id, kind, summary and status, for one scope (a folder such\n\
+as m5/editor) or the whole store. Use it before grep or asking: after a context\n\
+refresh, list your scope to find your handoff; before using another agent's\n\
+code, list its scope for an api note. include_bodies saves a {get_tool} per note.\n\
+kind and tag filter; superseded notes are left out unless include_superseded.\n\
+A log also shows last_section.\n"
+    );
+    let init = format!(
+        "\
+Create an empty store (.swarmnotes with _shared/report-format) in the working\n\
+directory or at SWARMNOTES_DIR. Rarely needed: the first {new_tool} creates it.\n"
+    );
+    let append = format!(
+        "\
+Add to a log: a running record such as a lane's decisions or progress,\n\
+appended many times a day. Adds a section headed with the date and time (UTC)\n\
+and your heading; no length limit. Read the end back with {get_tool} and last: 2.\n\
+Create the log first with {new_tool} and kind log.\n"
+    );
     json::arr(vec![
-        tool("init", INIT, init_schema(), false),
-        tool("ls", &ls_description(), ls_schema(), false),
-        tool("get", GET, get_schema(), true),
-        tool("new", &new, new_schema(), true),
-        tool("edit", &edit_description(), edit_schema(), true),
-        tool("supersede", &supersede, supersede_schema(), true),
-        tool("check", CHECK, check_schema(), false),
+        tool("init", &init, init_schema(), false),
+        tool("ls", &ls, ls_schema(), true),
+        tool("get", get, get_schema(), true),
+        tool("new", &new, new_schema(), false),
+        tool("edit", &edit, edit_schema(), false),
+        tool("supersede", &supersede, supersede_schema(), false),
+        tool("check", CHECK, check_schema(), true),
+        tool("append", &append, append_schema(), false),
     ])
 }
 
-fn tool(suffix: &str, description: &str, input: Value, _required: bool) -> Value {
+/// One tool entry. `read_only` marks a tool that changes nothing
+/// (`annotations.readOnlyHint`), so a host can hand it to a reviewer.
+fn tool(suffix: &str, description: &str, input: Value, read_only: bool) -> Value {
     let name = prog::tool(suffix);
-    json::obj(vec![
-        ("description", json::s(description)),
-        ("inputSchema", input),
-        ("name", json::s(&name)),
-        ("outputSchema", output_schema(&name)),
-    ])
+    let mut pairs = Vec::new();
+    if read_only {
+        pairs.push((
+            "annotations",
+            json::obj(vec![("readOnlyHint", json::bool_val(true))]),
+        ));
+    }
+    pairs.push(("description", json::s(description)));
+    pairs.push(("inputSchema", input));
+    pairs.push(("name", json::s(&name)));
+    pairs.push(("outputSchema", output_schema(&name)));
+    json::obj(pairs)
 }
-
 fn output_schema(name: &str) -> Value {
     json::obj(vec![
         (
@@ -276,6 +338,13 @@ fn get_schema() -> Value {
                      summary, body), oldest first. For handoffs written as deltas.",
                 ),
             ),
+            (
+                "last",
+                described(
+                    optional_typed("Last", "integer"),
+                    "For a log: return only its last N sections. Other notes come back whole.",
+                ),
+            ),
         ]),
         &["ids"],
     )
@@ -286,7 +355,13 @@ fn summary_prop(property: Value, description: &str) -> Value {
     let Value::Object(mut pairs) = described(property, description) else {
         unreachable!("described keeps an object")
     };
-    pairs.insert(1, ("maxLength".to_string(), Value::Number(SUMMARY_MAX.to_string())));
+    pairs.insert(
+        1,
+        (
+            "maxLength".to_string(),
+            Value::Number(SUMMARY_MAX.to_string()),
+        ),
+    );
     Value::Object(pairs)
 }
 
@@ -389,18 +464,6 @@ fn note_item() -> Value {
     ])
 }
 
-fn edit_description() -> String {
-    format!(
-        "\
-Correct a note in place: replace its summary, body, or tags; updated becomes today.\n\
-\n\
-For small fixes to a note you wrote (author must match the note's author).\n\
-To replace a note, or to change one someone else wrote, write a new note and\n\
-call {supersede} with old set to this note. Superseded notes cannot be edited.\n",
-        supersede = prog::tool("supersede"),
-    )
-}
-
 fn edit_schema() -> Value {
     let tags = json::obj(vec![
         (
@@ -419,10 +482,16 @@ fn edit_schema() -> Value {
     schema(
         &prog::tool("edit"),
         json::obj(vec![
-            ("id", described(str_prop("Id", None), "The note to correct.")),
+            (
+                "id",
+                described(str_prop("Id", None), "The note to correct."),
+            ),
             (
                 "author",
-                described(str_prop("Author", None), "Who is editing; must be the note's author."),
+                described(
+                    str_prop("Author", None),
+                    "Who is editing; must be the note's author.",
+                ),
             ),
             (
                 "summary",
@@ -431,8 +500,14 @@ fn edit_schema() -> Value {
                     &format!("New one-line summary, at most {SUMMARY_MAX} characters."),
                 ),
             ),
-            ("body", described(optional_str("Body"), "New body; replaces the whole body.")),
-            ("tags", described(tags, "New tag slugs; [] removes the tags.")),
+            (
+                "body",
+                described(optional_str("Body"), "New body; replaces the whole body."),
+            ),
+            (
+                "tags",
+                described(tags, "New tag slugs; [] removes the tags."),
+            ),
         ]),
         &["id", "author"],
     )
@@ -450,47 +525,68 @@ fn supersede_schema() -> Value {
 }
 
 fn check_schema() -> Value {
-    schema(&prog::tool("check"), json::obj(vec![]), &[])
-}
-
-const INIT: &str = "\
-Create the default store and its _shared/report-format note. Call it when\n\
-another tool reports that no store exists.\n\
-\n\
-Idempotent. path must be the current working directory, the directory in\n\
-SWARMNOTES_DIR, or the project directory whose .swarmnotes is\n\
-SWARMNOTES_DIR. Any other path is an error. Returns root (the store path)\n\
-and report_format (its note id).\n";
-
-fn ls_description() -> String {
-    format!(
-        "\
-List notes as id, kind, summary, and status. Use it before grep or asking:\n\
-after a context refresh, list your scope to find your handoff note; before\n\
-using another agent's code, list its scope for an api note.\n\
-\n\
-scope is a directory under the store (e.g. m5/editor); empty lists everything. kind filters\n\
-to one of decision, constraint, convention, context, format, finding,\n\
-attempt. Superseded notes are omitted unless include_superseded is true.\n\
-tag filters to one slug. include_bodies saves a {get} call per note. The\n\
-store is .swarmnotes/ or $SWARMNOTES_DIR.\n",
-        get = prog::tool("get"),
+    schema(
+        &prog::tool("check"),
+        json::obj(vec![
+            (
+                "full",
+                described(
+                    bool_prop("Full"),
+                    "Every problem line instead of the summary, a page at a time.",
+                ),
+            ),
+            (
+                "scope",
+                described(
+                    str_prop("Scope", Some("")),
+                    "Check one folder only (e.g. m6/fx).",
+                ),
+            ),
+            (
+                "offset",
+                described(
+                    optional_typed("Offset", "integer"),
+                    "With full: the next_offset of the last page.",
+                ),
+            ),
+            (
+                "limit",
+                described(
+                    optional_typed("Limit", "integer"),
+                    "With full: lines per page (default 100).",
+                ),
+            ),
+        ]),
+        &[],
     )
 }
 
-const GET: &str = "\
-Fetch one or more notes by ID: the notes a brief lists under Read first,\n\
-your handoff after a context refresh, or another agent's api note before\n\
-you call its code. Follows superseded_by, including multi-hop chains.\n\
-\n\
-Returns notes (the live note, with chain: the ids followed) and errors (ids\n\
-that failed). Other ids are still returned when one id is missing.\n\
-include_superseded adds the bodies of the notes each live note replaced.\n";
+fn append_schema() -> Value {
+    schema(
+        &prog::tool("append"),
+        json::obj(vec![
+            ("id", described(str_prop("Id", None), "The log note.")),
+            (
+                "heading",
+                described(
+                    str_prop("Heading", None),
+                    "One line naming this entry; the date and time are added for you.",
+                ),
+            ),
+            (
+                "body",
+                described(
+                    str_prop("Body", None),
+                    "The entry. Use ### for headings inside it.",
+                ),
+            ),
+        ]),
+        &["id", "heading", "body"],
+    )
+}
 
 const CHECK: &str = "\
-Lint every note in the store. Run it after editing note files by hand or\n\
-before committing .swarmnotes/.\n\
-\n\
-ok is false when there are errors. warnings (long bodies, missing author\n\
-or updated) do not fail the check. errors and warnings are the same\n\
-strings the CLI prints.\n";
+Find note files that are broken or are not notes (no header, unknown keys,\n\
+wrong kind). Returns a short summary: counts by problem and by folder, a few\n\
+examples, what to do about each, and .relatumignore lines for working folders.\n\
+full: true pages through every line. Run it after editing note files by hand.\n";

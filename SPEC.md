@@ -33,6 +33,39 @@ is still `.swarmnotes/`.
   own scope so listings stay small no matter how big the swarm gets.
 - `_shared` is reserved for notes every agent in the swarm may need.
 
+### 1.1 What is not a note (Relatum 1.5.0)
+
+Every command, the MCP tools, and lint skip these, with everything below
+them. An excluded file is not a note: `get` says it is excluded, `new`
+refuses an id under it, `ls` and `check` never see it.
+
+- A file or folder whose name starts with `.` (the store root itself
+  excepted).
+- A folder that directly holds an entry named `.not-notes` (any content,
+  usually empty). The marker in the store root is ignored.
+- A path matching a line of `.relatumignore` at the store root:
+  - UTF-8 (a BOM is dropped); each line trimmed of spaces and tabs; blank
+    lines and lines starting with `#` are skipped.
+  - No negation: a line starting with `!` is skipped and lint warns.
+  - `\` is read as `/`; one leading `/` is dropped. A trailing `/` means the
+    line matches folders only.
+  - The line is a path from the store root, split on `/`, and is compared
+    with paths of exactly that many segments (it is anchored: `scratch`
+    never matches `m6/scratch`; write `*/scratch/` for one level down).
+  - Within a segment `*` matches any run of characters; everything else is
+    literal and case-sensitive. There is no `**`, `?` or `[...]`.
+  - Names are compared as on disk, extension included (`m6/x.md`,
+    `m6/*.md`). An empty segment, `.` or `..` makes the line invalid
+    (skipped, lint warns).
+  - The file is read again on every call.
+
+```
+# .swarmnotes/.relatumignore
+m6/leverage-*/
+m5/lead/reviews/
+drafts/*.md
+```
+
 ## 2. Note IDs
 
 A note's ID is its path relative to the root, without `.md`:
@@ -94,6 +127,24 @@ inline as `[a, b]`. A `#` comment line is allowed. Fields:
 Unknown keys, duplicate keys, and a `superseded_by` on a note that is not
 `superseded` are lint errors. Tag slugs match `[a-z0-9][a-z0-9-]*`.
 
+Since 1.5.0, reading is lenient so a hand-written note with a usable header
+still loads, while lint still reports it:
+
+- `title` stands in for `summary` when `summary` is missing, blank, or a
+  list and `title` is a non-empty value. Lint warns ("title read as
+  summary"). When `summary` is usable, `title` is an unknown key.
+- Unknown keys are ignored when reading, kept when Relatum rewrites the
+  note (edit, supersede, append), and reported by lint as errors. They never
+  stop a note from loading.
+
+A note file **does not load** (the brief calls it damaged) when it is not
+UTF-8, has no `---` header or an unclosed one, has a header line without
+`:`, has no `kind` (missing, empty, or a list), has neither a usable
+`summary` nor a usable `title`, has a `status` other than `active`,
+`draft`, `superseded`, or has `status: superseded` without a valid
+`superseded_by` id (or `superseded_by` set on a note that is not
+superseded). Every other lint problem leaves the note loading.
+
 ### Kinds
 
 | kind         | written by | holds                                                       |
@@ -105,6 +156,27 @@ Unknown keys, duplicate keys, and a `superseded_by` on a note that is not
 | `format`     | parent     | how output should be shaped (e.g. the report format)        |
 | `finding`    | child      | something learned while working                             |
 | `attempt`    | child      | an approach tried that failed, and why                      |
+| `log`        | anyone     | a running record appended to many times (1.5.0)              |
+
+### Logs
+
+A `log` note is a preamble followed by dated sections. It has no word
+budget and may be created with an empty body.
+
+- A section starts at a body line beginning with `## ` at column 0, outside
+  a fenced code block (a line starting with three backticks or `~~~` opens a
+  fence; the next line starting with the same three characters closes it).
+  It runs to the next such line. Text before the first section is the
+  preamble.
+- `relatum append ID --heading H` (`relatum_append`) adds
+  `## YYYY-MM-DD HH:MMZ H` (UTC) and the body at the end and sets
+  `updated`. It refuses a body line that would start a section (use `###`).
+  Concurrent appends are serialised by a lock file `.<name>.md.lock` beside
+  the note; a lock older than ten seconds is taken over.
+- `relatum get ID --last N` and `relatum_get` with `last: N` return only the
+  last N sections; `relatum_get` adds `sections` (the count) for a log, and
+  `relatum_ls` adds `last_section` (the newest heading).
+- A log is not a rule: briefs may name it and its last heading.
 
 ### Size
 
@@ -174,7 +246,19 @@ swarm state), and delete a scope when its work is merged.
 
 ## 7. Lint
 
-`relatum check` reads every `*.md` note under the root.
+`relatum check` reads every `*.md` note under the root that is not excluded
+(section 1.1). `relatum check --summary` prints, and `relatum check --json`
+and `relatum_check` return, a bounded summary instead of every line: `ok`,
+`notes`, `damaged` (notes that do not load), `errors`, `warnings`,
+`classes` (up to 12, errors first by count: `class`, `severity`, `count`,
+`fix` saying what to do, up to two `examples` with `id` and `cause`),
+`folders` (up to 8, by errors), and `ignore_suggestions` (up to five
+`.relatumignore` lines for the shallowest folders where no file loads with
+a known kind and a valid id; numbered siblings become one `name-*/` line).
+It is at most 4000 bytes of compact JSON. `relatum_check` with `full: true`
+returns `ok`, `errors`, `warnings` (the CLI lines) a page at a time
+(`limit`, default 100); `total`, `offset` and `next_offset` appear when the
+page does not hold everything. `scope` checks one folder.
 
 Errors (exit 1). `ls` still hides superseded notes unless `--all`, and this
 list is what v0.2 treats as a hard failure:
@@ -184,7 +268,7 @@ list is what v0.2 treats as a hard failure:
 - duplicate or unknown frontmatter keys
 - `kind` missing or not one of the kinds above
 - `summary` missing or longer than 200 characters (100 before Relatum 1.4.0)
-- empty body
+- empty body (allowed for a `log`)
 - `status` not `active`, `draft`, or `superseded`
 - `superseded` without `superseded_by`, a target that is not a valid id, a
   missing target, a cycle, a chain that does not end on a live note, or a
@@ -196,9 +280,11 @@ list is what v0.2 treats as a hard failure:
 
 Warnings (printed, exit 0 when there are no errors):
 
-- body over 300 words
+- body over 300 words (not for a `log`)
 - missing `author`
 - missing `updated`
+- `title` read as the summary
+- a `.relatumignore` line that is not a pattern
 
 `relatum ls` hides `superseded` notes unless `--all`. With `--all`, a
 superseded row is marked `[-> <id>]`. Drafts are marked `[draft]`.
@@ -238,7 +324,18 @@ or PyPI. The names `examen` on those indexes belong to unrelated projects.
 npm packages are `@iron_adamant/relatum` and `@iron_adamant/relatum-<os>-<arch>`.
 
 Tools: `relatum_init`, `relatum_ls`, `relatum_get`, `relatum_new`,
-`relatum_edit`, `relatum_supersede`, `relatum_check`. `relatum_edit` is the
+`relatum_edit`, `relatum_supersede`, `relatum_check`, `relatum_append`.
+The first `relatum_new` with no store creates it where `relatum_init` would
+and returns `created_store`. Before each tool call the server compares the
+size and time of every note file with the previous call and reads the ones
+that changed; the reply carries `note_problems` (or, for an error, a
+`Note problems:` line) naming each that does not load or loads with lint
+errors, at most five. The first call of a session names the count of notes
+that do not load, once. `relatum ready [--json]` prints one line:
+`tool`, `version`, `ready`, `state` (`ready`, `missing` (the first
+`relatum_new` creates it, so `ready` is true), `damaged` (notes that load
+are still served, so `ready` is true; the summary names the first cause)),
+`summary`, `fix`. `relatum_edit` is the
 in-place correction of section 5: it replaces a live note's summary, body,
 or tags and sets `updated` to today, and refuses unless `author` matches
 the note's author (a note with no author takes the editor's). A superseded
@@ -270,7 +367,8 @@ was expected, and how to call again.
 
 The server's tools are in groups: `core` (`relatum_ls`, `relatum_get`,
 `relatum_new`, always on), `revise` (`relatum_edit`, `relatum_supersede`),
-`lint` (`relatum_check`), and `setup` (`relatum_init`). `RELATUM_TOOLS` (an
+`lint` (`relatum_check`), `setup` (`relatum_init`), and `log`
+(`relatum_append`). `RELATUM_TOOLS` (an
 allowlist) and `RELATUM_DISABLE` (applied after it) take comma-separated
 group or tool names; they hide tools from `tools/list` and make calls to
 them return one line naming the variable to change. An unknown name, or

@@ -1,0 +1,5 @@
+say in one line whether the store can be used (exit 0 either way)
+
+options:
+  -h, --help  show this help message and exit
+  --json      one line of JSON: tool, version, ready, state, summary, fix

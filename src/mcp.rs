@@ -1,19 +1,19 @@
 //! Stdio MCP server. Newline-delimited JSON-RPC, no third-party crate.
 
+use crate::batch;
 use crate::error::NoteError;
+use crate::grammar::{self, DIR_NAME};
 use crate::json::{self, Value};
 use crate::mcp_groups::{Groups, Surface};
 use crate::mcp_schema;
 use crate::mcp_support::{
-    InvokeErr, INVALID, lookup, bool_or, check_optional_bool, check_optional_str, optional_int, optional_string, optional_tags, path_is_null,
-    require_present_str, require_str, require_string_list, store_for_init, string_or, type_error,
-    validate_ls, Want,
+    bool_or, check_optional_bool, check_optional_str, lookup, optional_int, optional_string,
+    optional_tags, path_is_null, require_present_str, require_str, require_string_list,
+    store_for_init, string_or, type_error, validate_ls, InvokeErr, Want, INVALID,
 };
-use crate::batch;
 use crate::ops::{self, TagsIn};
 use crate::prog;
 use crate::pystr::{py_list, py_repr};
-use crate::grammar::{self, DIR_NAME};
 use crate::store::{self, canonical_dir};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,7 @@ pub fn serve() -> i32 {
         }
     };
     let mut initialized = false;
+    let mut watch = crate::watch::Watch::default();
     let stdin = std::io::stdin();
     let mut reader = std::io::BufReader::new(stdin.lock());
     let mut line = String::new();
@@ -66,7 +67,8 @@ pub fn serve() -> i32 {
                     let _ = stdout.write_all(b"\n");
                     let _ = stdout.flush();
                 }
-                if let Some(response) = handle_line(trimmed, &groups, &mut initialized) {
+                if let Some(response) = handle_line(trimmed, &groups, &mut initialized, &mut watch)
+                {
                     let mut stdout = std::io::stdout();
                     let _ = stdout.write_all(response.as_bytes());
                     let _ = stdout.write_all(b"\n");
@@ -80,7 +82,12 @@ pub fn serve() -> i32 {
 
 const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
 
-fn handle_line(line: &str, groups: &Groups, initialized: &mut bool) -> Option<String> {
+fn handle_line(
+    line: &str,
+    groups: &Groups,
+    initialized: &mut bool,
+    watch: &mut crate::watch::Watch,
+) -> Option<String> {
     let surface = groups.surface();
     let value = match json::parse(line) {
         Ok(value) => value,
@@ -96,9 +103,8 @@ fn handle_line(line: &str, groups: &Groups, initialized: &mut bool) -> Option<St
         return Some(rpc_error(&id, -32600, "Invalid Request", None));
     };
     let id = value.get("id").cloned();
-    let Some(id) = id else {
-        return None;
-    };
+    let id = id?;
+
     let params = value.get("params");
     let result = match method {
         "initialize" => {
@@ -107,10 +113,15 @@ fn handle_line(line: &str, groups: &Groups, initialized: &mut bool) -> Option<St
         }
         "ping" => Ok(json::obj(vec![])),
         "tools/list" => Ok(json::obj(vec![("tools", listed_tools(surface))])),
-        "tools/call" => call_tool(params, surface),
+        "tools/call" => call_tool(params, surface, watch),
         "resources/list" => Ok(json::obj(vec![("resources", json::arr(vec![]))])),
         "prompts/list" => Ok(json::obj(vec![("prompts", json::arr(vec![]))])),
-        other => Err(rpc_error(&id, -32601, "Method not found", Some(json::s(other)))),
+        other => Err(rpc_error(
+            &id,
+            -32601,
+            "Method not found",
+            Some(json::s(other)),
+        )),
     };
     match result {
         Ok(body) => Some(rpc_ok(&id, body)),
@@ -120,8 +131,9 @@ fn handle_line(line: &str, groups: &Groups, initialized: &mut bool) -> Option<St
 
 /// tools/list, minus switched-off tools.
 fn listed_tools(surface: &Surface) -> Value {
-    let Value::Array(tools) = mcp_schema::tools() else {
-        return mcp_schema::tools();
+    let on = |suffix: &str| surface.is_on(suffix);
+    let Value::Array(tools) = mcp_schema::tools(&on) else {
+        return mcp_schema::tools(&on);
     };
     let prefix = format!("{}_", prog::NAME);
     Value::Array(
@@ -136,7 +148,8 @@ fn listed_tools(surface: &Surface) -> Value {
 }
 
 fn initialize(params: Option<&Value>, groups: &Groups) -> Value {
-    let mut instructions = mcp_schema::instructions();
+    let surface = groups.surface();
+    let mut instructions = mcp_schema::instructions(&|suffix: &str| surface.is_on(suffix));
     instructions.push_str(&groups.instructions_tail());
     let version = params
         .and_then(|params| params.get("protocolVersion"))
@@ -176,7 +189,11 @@ fn initialize(params: Option<&Value>, groups: &Groups) -> Value {
     ])
 }
 
-fn call_tool(params: Option<&Value>, surface: &Surface) -> Result<Value, String> {
+fn call_tool(
+    params: Option<&Value>,
+    surface: &Surface,
+    watch: &mut crate::watch::Watch,
+) -> Result<Value, String> {
     let name = params
         .and_then(|params| params.get("name"))
         .and_then(Value::as_str)
@@ -190,33 +207,76 @@ fn call_tool(params: Option<&Value>, surface: &Surface) -> Result<Value, String>
         log_fail(name, &text);
         return Ok(tool_error(&text));
     }
-    let suffix = name.strip_prefix(&format!("{}_", prog::NAME)).unwrap_or(name);
+    let suffix = name
+        .strip_prefix(&format!("{}_", prog::NAME))
+        .unwrap_or(name);
     if let Some(text) = surface.refusal(suffix) {
         log_fail(name, &text);
         return Ok(tool_error(&text));
     }
-    match invoke(name, &arguments) {
-        Ok(value) => Ok(tool_ok(value)),
+    // Note files changed by hand since the last call: say at once which no
+    // longer load. `check` reports everything itself.
+    let notices = watch.notices(&|suffix: &str| named(surface, suffix), suffix == "check");
+    match invoke(name, &arguments, surface) {
+        Ok(mut value) => {
+            if !notices.is_empty() {
+                if let Value::Object(pairs) = &mut value {
+                    pairs.push((
+                        "note_problems".to_string(),
+                        json::arr(notices.iter().map(|line| json::s(line)).collect()),
+                    ));
+                }
+            }
+            Ok(tool_ok(value))
+        }
         Err(InvokeErr::Note(message)) => {
-            let text = format!("Error executing tool {name}: {message}");
+            let text = format!(
+                "Error executing tool {name}: {message}{}",
+                notice_text(&notices)
+            );
             log_fail(name, &text);
             Ok(tool_error(&text))
         }
         Err(InvokeErr::Validation { fields, text }) => {
             log_rejected(name, &fields);
-            let text = format!("Error executing tool {name}: {text}");
+            let text = format!(
+                "Error executing tool {name}: {text}{}",
+                notice_text(&notices)
+            );
             Ok(tool_error(&text))
         }
     }
 }
 
-fn known_tool(name: &str) -> bool {
-    ["init", "ls", "get", "new", "edit", "supersede", "check"]
-        .iter()
-        .any(|suffix| name == prog::tool(suffix))
+fn notice_text(notices: &[String]) -> String {
+    if notices.is_empty() {
+        return String::new();
+    }
+    format!("\nNote problems: {}", notices.join("; "))
 }
 
-fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
+/// A tool's name as the agent sees it, or `None` when it is switched off
+/// in this session (a hint must never point at a tool that is off).
+pub(crate) fn named(surface: &Surface, suffix: &str) -> Option<String> {
+    surface.is_on(suffix).then(|| prog::shown(suffix))
+}
+
+fn known_tool(name: &str) -> bool {
+    [
+        "init",
+        "ls",
+        "get",
+        "new",
+        "edit",
+        "supersede",
+        "check",
+        "append",
+    ]
+    .iter()
+    .any(|suffix| name == prog::tool(suffix))
+}
+
+fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeErr> {
     if name == prog::tool("init") {
         let path = require_str(args, "path", true)?;
         let path = path.unwrap_or(".");
@@ -244,9 +304,9 @@ fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
             .filter(|text| !text.is_empty())
             .map(|text| ops::parse_since(&text))
             .transpose()
-            .map_err(note)?;
-        let root = tool_root()?;
-        check_scope(&root, scope)?;
+            .map_err(|err| note(err, surface))?;
+        let root = tool_root(surface)?;
+        check_scope(&root, scope, surface)?;
         let query = ops::LsQuery {
             scope: scope.to_string(),
             kind,
@@ -257,7 +317,7 @@ fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
             details,
             bodies,
         };
-        let listing = ops::list_notes_with(&root, &query).map_err(note)?;
+        let listing = ops::list_notes_with(&root, &query).map_err(|err| note(err, surface))?;
         let notes = listing
             .rows
             .into_iter()
@@ -270,6 +330,9 @@ fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
                 ];
                 if let Some(next) = row.superseded_by {
                     pairs.push(("superseded_by", json::s(&next)));
+                }
+                if let Some(last) = row.last_section {
+                    pairs.push(("last_section", json::s(&last)));
                 }
                 if let Some(details) = row.details {
                     if let Some(author) = details.author {
@@ -300,12 +363,20 @@ fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
         if ids.is_empty() {
             return Err(InvokeErr::Note(format!(
                 "{} needs at least one note id",
-                prog::tool("get")
+                prog::shown("get")
             )));
         }
         check_optional_bool(name, args, "include_superseded")?;
         let history = bool_or(args, "include_superseded", false);
-        let root = tool_root()?;
+        let last = match optional_int(name, args, "last")? {
+            Some(n) if n < 1 => {
+                return Err(InvokeErr::Note(format!(
+                    "last must be at least 1 (the number of sections to return from the end of a log), not {n}"
+                )))
+            }
+            other => other.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+        };
+        let root = tool_root(surface)?;
         let mut found = Vec::new();
         let mut errors = Vec::new();
         for id in ids {
@@ -313,14 +384,20 @@ fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
                 Ok(resolved) => found.push((id, resolved)),
                 Err(err) => errors.push(json::obj(vec![
                     ("id", json::s(&id)),
-                    ("error", json::s(&agent_message(err))),
+                    ("error", json::s(&agent_message(err, surface))),
                 ])),
             }
         }
-        let mut notes: Vec<Value> = found.iter().map(|(id, resolved)| fetched(id, resolved)).collect();
+        let mut notes: Vec<Value> = found
+            .iter()
+            .map(|(id, resolved)| fetched(id, resolved, last))
+            .collect();
         if history && !found.is_empty() {
-            let live: Vec<&str> = found.iter().map(|(_, resolved)| resolved.final_id.as_str()).collect();
-            let replaced = ops::replaced_notes(&root, &live).map_err(note)?;
+            let live: Vec<&str> = found
+                .iter()
+                .map(|(_, resolved)| resolved.final_id.as_str())
+                .collect();
+            let replaced = ops::replaced_notes(&root, &live).map_err(|err| note(err, surface))?;
             for (fetched, replaced) in notes.iter_mut().zip(replaced) {
                 if let Value::Object(pairs) = fetched {
                     pairs.push(("superseded".to_string(), replaced_list(&replaced)));
@@ -334,7 +411,7 @@ fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
     }
     if name == prog::tool("new") {
         if let Some(items) = lookup(args, "notes").filter(|value| !matches!(value, Value::Null)) {
-            return new_batch(name, args, items);
+            return new_batch(name, args, items, surface);
         }
         let id = require_present_str(name, args, "id")?;
         let kind = require_present_str(name, args, "kind")?;
@@ -345,7 +422,7 @@ fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
         let tags = optional_tags(name, args)?;
         let author = optional_string(args, "author");
         let supersedes = optional_string(args, "supersedes").filter(|old| !old.is_empty());
-        let root = tool_root()?;
+        let (root, created) = root_for_write(surface)?;
         if let Some(old) = supersedes {
             let item = ops::NewNote {
                 id: id.clone(),
@@ -356,8 +433,10 @@ fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
                 tags: tags.map(TagsIn::List),
                 supersedes: Some(old.clone()),
             };
-            ops::add_notes(&root, vec![item], false).map_err(note)?;
-            return Ok(json::obj(vec![("id", json::s(&id)), ("superseded", json::s(&old))]));
+            ops::add_notes(&root, vec![item], false).map_err(|err| note(err, surface))?;
+            let mut pairs = vec![("id", json::s(&id)), ("superseded", json::s(&old))];
+            push_created(&mut pairs, created);
+            return Ok(json::obj(pairs));
         }
         ops::add_note(
             &root,
@@ -368,25 +447,27 @@ fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
             author.as_deref(),
             tags.map(TagsIn::List),
         )
-        .map_err(note)?;
-        return Ok(json::obj(vec![("id", json::s(&id))]));
+        .map_err(|err| note(err, surface))?;
+        let mut pairs = vec![("id", json::s(&id))];
+        push_created(&mut pairs, created);
+        return Ok(json::obj(pairs));
     }
     if name == prog::tool("supersede") {
         let old = require_present_str(name, args, "old")?;
         let new = require_present_str(name, args, "new")?;
-        let root = tool_root()?;
+        let root = tool_root(surface)?;
         let (old, new) = ops::supersede_note(&root, &old, &new).map_err(|err| {
             // Usually the relatum_new for the replacement failed first.
             if err.message == format!("no such note: {new}") {
                 return InvokeErr::Note(format!(
                     "no such note: {new}. Write the replacement first with {tool} (summary at most \
                      {max} characters), then call {supersede} again.",
-                    tool = prog::tool("new"),
+                    tool = prog::shown("new"),
                     max = grammar::SUMMARY_MAX,
-                    supersede = prog::tool("supersede"),
+                    supersede = prog::shown("supersede"),
                 ));
             }
-            note(err)
+            note(err, surface)
         })?;
         return Ok(json::obj(vec![
             ("old", json::s(&old)),
@@ -403,23 +484,59 @@ fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
             body: optional_string(args, "body"),
             tags: optional_tags(name, args)?,
         };
-        let root = tool_root()?;
-        let updated = ops::edit_note(&root, &id, &author, change).map_err(note)?;
-        return Ok(json::obj(vec![("id", json::s(&id)), ("updated", json::s(&updated))]));
+        let root = tool_root(surface)?;
+        let updated =
+            ops::edit_note(&root, &id, &author, change).map_err(|err| note(err, surface))?;
+        return Ok(json::obj(vec![
+            ("id", json::s(&id)),
+            ("updated", json::s(&updated)),
+        ]));
     }
     if name == prog::tool("check") {
-        let root = tool_root()?;
-        let (errors, warnings) = ops::check(&root).map_err(note)?;
+        check_optional_bool(name, args, "full")?;
+        check_optional_str(name, args, "scope")?;
+        let full = bool_or(args, "full", false);
+        let offset = optional_int(name, args, "offset")?.unwrap_or(0);
+        let limit = optional_int(name, args, "limit")?.unwrap_or(crate::lint::PAGE as i64);
+        if offset < 0 || limit < 1 {
+            return Err(InvokeErr::Note(
+                "offset must be 0 or more and limit at least 1".to_string(),
+            ));
+        }
+        let scope = string_or(args, "scope", "").trim_matches('/').to_string();
+        let root = tool_root(surface)?;
+        if !scope.is_empty() {
+            check_scope(&root, &scope, surface)?;
+        }
+        let lint = crate::lint::lint(&root, &scope).map_err(|err| note(err, surface))?;
+        if full {
+            return Ok(crate::lint::page(&lint, offset as usize, limit as usize));
+        }
+        return Ok(crate::lint::summary(&lint, &|suffix: &str| {
+            named(surface, suffix)
+        }));
+    }
+    if name == prog::tool("append") {
+        let id = require_present_str(name, args, "id")?;
+        let heading = require_present_str(name, args, "heading")?;
+        let body = require_present_str(name, args, "body")?;
+        let root = tool_root(surface)?;
+        let done = crate::log::append(&root, &id, &heading, &body).map_err(|err| {
+            if err.message == format!("no such note: {id}") {
+                let make = named(surface, "new").map(|new| {
+                    format!(
+                        " Create it first: {new} with id {id}, kind log, a one-line summary, and body \"\" (or what the log is for)."
+                    )
+                });
+                return InvokeErr::Note(format!("no such note: {id}.{}", make.unwrap_or_default()));
+            }
+            note(err, surface)
+        })?;
         return Ok(json::obj(vec![
-            ("ok", json::bool_val(errors.is_empty())),
-            (
-                "errors",
-                json::arr(errors.iter().map(|item| json::s(item)).collect()),
-            ),
-            (
-                "warnings",
-                json::arr(warnings.iter().map(|item| json::s(item)).collect()),
-            ),
+            ("id", json::s(&id)),
+            ("heading", json::s(&done.heading)),
+            ("sections", Value::Number(done.sections.to_string())),
+            ("updated", json::s(&done.updated)),
         ]));
     }
     Err(InvokeErr::Note(format!("Unknown tool: {name}")))
@@ -427,7 +544,12 @@ fn invoke(name: &str, args: &Value) -> Result<Value, InvokeErr> {
 
 /// `relatum_new` with `notes`: every note is checked, then all are written,
 /// or none are.
-fn new_batch(name: &str, args: &Value, items: &Value) -> Result<Value, InvokeErr> {
+fn new_batch(
+    name: &str,
+    args: &Value,
+    items: &Value,
+    surface: &Surface,
+) -> Result<Value, InvokeErr> {
     let Value::Array(items) = items else {
         return Err(type_error(name, "notes", Want::NoteList, items));
     };
@@ -458,9 +580,13 @@ fn new_batch(name: &str, args: &Value, items: &Value) -> Result<Value, InvokeErr
             None => format!("{INVALID}{}. Nothing was written.", err.text),
         },
     })?;
-    let root = tool_root()?;
-    let added = ops::add_notes(&root, notes, true)
-        .map_err(|err| InvokeErr::Note(format!("{} Nothing was written.", agent_message(err))))?;
+    let (root, created) = root_for_write(surface)?;
+    let added = ops::add_notes(&root, notes, true).map_err(|err| {
+        InvokeErr::Note(format!(
+            "{} Nothing was written.",
+            agent_message(err, surface)
+        ))
+    })?;
     let ids = added.iter().map(|item| json::s(&item.id)).collect();
     let superseded: Vec<Value> = added
         .iter()
@@ -474,26 +600,41 @@ fn new_batch(name: &str, args: &Value, items: &Value) -> Result<Value, InvokeErr
     if !superseded.is_empty() {
         result.push(("superseded", json::arr(superseded)));
     }
+    push_created(&mut result, created);
     Ok(json::obj(result))
 }
 
-fn fetched(requested: &str, resolved: &ops::Resolved) -> Value {
+fn fetched(requested: &str, resolved: &ops::Resolved, last: Option<usize>) -> Value {
     let note = &resolved.note;
+    let is_log = note.get_str("kind") == Some(grammar::LOG_KIND);
+    let (body, sections) = if is_log {
+        let total = crate::log::section_starts(&note.body).len();
+        match last {
+            Some(n) => crate::log::last_sections(&note.body, n),
+            None => (note.body.trim_end_matches('\n').to_string(), total),
+        }
+    } else {
+        (note.body.trim_end_matches('\n').to_string(), 0)
+    };
     let mut pairs = vec![
         ("requested_id", json::s(requested)),
         ("id", json::s(&resolved.final_id)),
         ("kind", json::s(note.get_str("kind").unwrap_or(""))),
-        ("summary", json::s(note.get_str("summary").unwrap_or(""))),
+        ("summary", json::s(note.summary())),
         (
             "status",
             json::s(note.get_str("status").unwrap_or("active")),
         ),
-        ("body", json::s(note.body.trim_end_matches('\n'))),
+        ("body", json::s(&body)),
         (
             "chain",
             json::arr(resolved.chain.iter().map(|id| json::s(id)).collect()),
         ),
     ];
+    if is_log {
+        // How many sections the log has; body holds the last `last` of them.
+        pairs.push(("sections", Value::Number(sections.to_string())));
+    }
     if let Some(author) = note.get_str("author") {
         if !author.is_empty() {
             pairs.push(("author", json::s(author)));
@@ -509,7 +650,6 @@ fn fetched(requested: &str, resolved: &ops::Resolved) -> Value {
     }
     json::obj(pairs)
 }
-
 /// `superseded` on a fetched note: the notes it replaced, oldest first.
 fn replaced_list(replaced: &[ops::Replaced]) -> Value {
     json::arr(
@@ -519,7 +659,7 @@ fn replaced_list(replaced: &[ops::Replaced]) -> Value {
                 json::obj(vec![
                     ("id", json::s(&old.id)),
                     ("superseded_by", json::s(&old.superseded_by)),
-                    ("summary", json::s(old.note.get_str("summary").unwrap_or(""))),
+                    ("summary", json::s(old.note.summary())),
                     ("body", json::s(old.note.body.trim_end_matches('\n'))),
                 ])
             })
@@ -527,23 +667,72 @@ fn replaced_list(replaced: &[ops::Replaced]) -> Value {
     )
 }
 
-fn note(err: NoteError) -> InvokeErr {
-    InvokeErr::Note(agent_message(err))
+fn note(err: NoteError, surface: &Surface) -> InvokeErr {
+    InvokeErr::Note(agent_message(err, surface))
 }
 
-/// An agent cannot run the CLI's `init`, so a missing store names the tool
-/// to call and the directory the server is looking from.
-fn tool_root() -> Result<PathBuf, InvokeErr> {
-    match store::locate().map_err(note)? {
+/// The store for a write. With none, the first write creates it where
+/// relatum_init would (C5); the second value is its path, to say so once.
+fn root_for_write(surface: &Surface) -> Result<(PathBuf, Option<String>), InvokeErr> {
+    match store::locate() {
+        Ok(Some(root)) => Ok((root, None)),
+        Ok(None) | Err(_) => {
+            let root = create_store().map_err(|err| note(err, surface))?;
+            let shown = canonical_dir(root.clone()).display().to_string();
+            Ok((root, Some(shown)))
+        }
+    }
+}
+
+fn push_created(pairs: &mut Vec<(&str, Value)>, created: Option<String>) {
+    if let Some(shown) = created {
+        pairs.push((
+            "created_store",
+            json::s(&format!(
+                "{shown} (there was no store; it now also holds _shared/report-format)"
+            )),
+        ));
+    }
+}
+
+/// Where the first `relatum_new` creates a store when there is none: where
+/// `relatum_init` would (SWARMNOTES_DIR, else .swarmnotes in the working
+/// directory).
+fn create_store() -> Result<PathBuf, NoteError> {
+    let env = std::env::var("SWARMNOTES_DIR").unwrap_or_default();
+    let env = env.trim();
+    let target = if env.is_empty() {
+        crate::mcp_support::store_for_init(".")?
+    } else {
+        std::fs::create_dir_all(env).map_err(|err| {
+            NoteError::new(format!("SWARMNOTES_DIR={env} cannot be created: {err}"))
+        })?;
+        crate::mcp_support::store_for_init(env)?
+    };
+    store::ensure_store(&target)
+}
+
+/// The store, or an error that says what to do: the first relatum_new
+/// creates one (C5); relatum_init when it is on.
+fn tool_root(surface: &Surface) -> Result<PathBuf, InvokeErr> {
+    match store::locate().map_err(|err| note(err, surface))? {
         Some(root) => Ok(root),
         None => {
             let here = std::env::current_dir()
                 .map(|dir| canonical_dir(dir).display().to_string())
                 .unwrap_or_else(|_| ".".to_string());
+            let init = named(surface, "init")
+                .map(|init| format!(", or {init} creates it empty"))
+                .unwrap_or_default();
+            let env = if prog::behind_harness() {
+                String::new()
+            } else {
+                " To use a store elsewhere, set SWARMNOTES_DIR to its path in this server's MCP config.".to_string()
+            };
             Err(InvokeErr::Note(format!(
-                "no {DIR_NAME}/ found in {here} or any parent. Call {init} to create one \
-                 there, or set SWARMNOTES_DIR to the store path in this server's MCP config.",
-                init = prog::tool("init"),
+                "no {DIR_NAME}/ found in {here} or any parent, so there are no notes yet. \
+                 {new} with your first note creates the store there{init}.{env}",
+                new = prog::shown("new"),
             )))
         }
     }
@@ -551,47 +740,69 @@ fn tool_root() -> Result<PathBuf, InvokeErr> {
 
 /// A scope exists once a note is written under it. Say so instead of only
 /// "no such scope", so a child listing its own fresh scope knows what to do.
-fn check_scope(root: &Path, scope: &str) -> Result<(), InvokeErr> {
+fn check_scope(root: &Path, scope: &str, _surface: &Surface) -> Result<(), InvokeErr> {
     let scope = scope.trim_matches('/');
     if store::scope_dir(root, scope).is_dir() {
+        let parts: Vec<&str> = scope.split('/').collect();
+        if let Some(why) = crate::exclude::Filter::load(root).why_excluded(root, &parts, true) {
+            return Err(InvokeErr::Note(format!(
+                "scope {scope} is excluded from notes ({why}); nothing in it is a note"
+            )));
+        }
         return Ok(());
     }
     let next = if grammar::valid_id(scope) {
         format!(
             "Nothing is written there yet; {new} with an id like {scope}/<slug> creates it.",
-            new = prog::tool("new")
+            new = prog::shown("new")
         )
     } else {
-        format!("{ls} with no scope lists every note.", ls = prog::tool("ls"))
+        format!(
+            "{ls} with no scope lists every note.",
+            ls = prog::shown("ls")
+        )
     };
     Err(InvokeErr::Note(format!("no such scope: {scope}. {next}")))
 }
 
 /// Error text for a tool result. An invalid id also says what a valid one
-/// looks like.
-fn agent_message(err: NoteError) -> String {
+/// looks like. Tools that are off in this session are not named.
+fn agent_message(err: NoteError, surface: &Surface) -> String {
     // A batch error names its item first; explain the rest as usual.
     if let Some((head, rest)) = err.message.split_once("]: ") {
         if head.starts_with("notes[") && head[6..].bytes().all(|b| b.is_ascii_digit()) {
-            let inner = agent_message(NoteError::new(rest));
+            let inner = agent_message(NoteError::new(rest), surface);
             let end = if inner.ends_with('.') { "" } else { "." };
             return format!("{head}]: {inner}{end}");
         }
     }
-    let (edit, supersede) = (prog::tool("edit"), prog::tool("supersede"));
+    let (edit, supersede) = (named(surface, "edit"), named(surface, "supersede"));
     if let Some(rest) = err.message.strip_prefix("note already exists: ") {
         let id = rest.trim_end_matches(" (pick another id)");
+        let mut ways = Vec::new();
+        if let Some(edit) = &edit {
+            ways.push(format!("{edit} for a small fix by its author"));
+        }
+        if let Some(supersede) = &supersede {
+            ways.push(format!(
+                "write the replacement under a new id and call {supersede} with old={id}"
+            ));
+        }
+        if ways.is_empty() {
+            return format!("note already exists: {id}. Pick another id.");
+        }
         return format!(
-            "note already exists: {id}. Pick another id. To change {id}: {edit} for a small fix by \
-             its author, or write the replacement under a new id and call {supersede} with old={id}."
+            "note already exists: {id}. Pick another id. To change {id}: {}.",
+            ways.join(", or ")
         );
     }
     if err.message.contains("; only its author edits it in place") {
-        return format!(
-            "{}. Write a finding with your view, or write a replacement under a new id and call \
-             {supersede} with old set to this note.",
-            err.message
-        );
+        let replace = supersede
+            .map(|supersede| {
+                format!(", or write a replacement under a new id and call {supersede} with old set to this note")
+            })
+            .unwrap_or_default();
+        return format!("{}. Write a finding with your view{replace}.", err.message);
     }
     if err.message.starts_with("invalid note id:") {
         return format!(
@@ -602,7 +813,6 @@ fn agent_message(err: NoteError) -> String {
     }
     err.message
 }
-
 fn tool_ok(value: Value) -> Value {
     json::obj(vec![
         (
@@ -614,10 +824,7 @@ fn tool_ok(value: Value) -> Value {
             ])]),
         ),
         ("isError", json::bool_val(false)),
-        (
-            "structuredContent",
-            json::obj(vec![("result", value)]),
-        ),
+        ("structuredContent", json::obj(vec![("result", value)])),
     ])
 }
 
@@ -665,11 +872,7 @@ fn eprint_line(text: &str) {
 }
 
 fn log_fail(name: &str, text: &str) {
-    eprint_line(&format!(
-        "Tool {} failed: {}",
-        py_repr(name),
-        py_repr(text)
-    ));
+    eprint_line(&format!("Tool {} failed: {}", py_repr(name), py_repr(text)));
 }
 
 fn log_rejected(name: &str, fields: &[String]) {
@@ -679,4 +882,3 @@ fn log_rejected(name: &str, fields: &[String]) {
         py_list(fields)
     ));
 }
-

@@ -46,6 +46,14 @@ impl Value {
             _ => None,
         }
     }
+
+    /// A whole, non-negative number.
+    pub fn as_str_number(&self) -> Option<usize> {
+        match self {
+            Value::Number(text) => text.parse().ok(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -77,7 +85,7 @@ struct Parser<'a> {
     i: usize,
 }
 
-impl<'a> Parser<'a> {
+impl Parser<'_> {
     fn err(&self, message: &str) -> JsonError {
         JsonError {
             message: message.to_string(),
@@ -417,10 +425,5 @@ pub fn arr(items: Vec<Value>) -> Value {
 }
 
 pub fn obj(pairs: Vec<(&str, Value)>) -> Value {
-    Value::Object(
-        pairs
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect(),
-    )
+    Value::Object(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }

@@ -1,8 +1,8 @@
 //! Note commands shared by the CLI and the MCP tools.
 
-use crate::clock::{self, valid_date};
+use crate::clock;
 use crate::error::{NoteError, NoteResult};
-use crate::grammar::{self, KINDS, STATUSES, SUMMARY_MAX, WORD_BUDGET};
+use crate::grammar::{self, KINDS, SUMMARY_MAX};
 use crate::meta::{self, MetaVal, Note};
 use crate::pystr::py_repr;
 use crate::store;
@@ -15,6 +15,8 @@ pub struct Row {
     pub summary: String,
     pub status: String,
     pub superseded_by: Option<String>,
+    /// For a log: the heading of its last section.
+    pub last_section: Option<String>,
     /// Filled only when `LsQuery::details` is set.
     pub details: Option<Details>,
     /// Filled only when `LsQuery::bodies` is set: the body, cut to fit the
@@ -166,7 +168,8 @@ fn prepare_note(
         )));
     }
     let summary = checked_summary(summary)?;
-    if body.trim().is_empty() {
+    // A log may start empty: its sections come from append.
+    if body.trim().is_empty() && kind != grammar::LOG_KIND {
         return Err(NoteError::new(
             "empty body (pass --body or pipe text on stdin)",
         ));
@@ -238,16 +241,39 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
     };
     let mut plan: Vec<Planned> = Vec::new();
     for (index, item) in notes.into_iter().enumerate() {
-        let note = prepare_note(&item.kind, &item.summary, &item.body, item.author.as_deref(), item.tags)
-            .map_err(|err| at(index, err))?;
+        let note = prepare_note(
+            &item.kind,
+            &item.summary,
+            &item.body,
+            item.author.as_deref(),
+            item.tags,
+        )
+        .map_err(|err| at(index, err))?;
         let path = store::note_path(root, &item.id).map_err(|err| at(index, err))?;
+        if let Some(why) = store::excluded_id(root, &item.id) {
+            return Err(at(
+                index,
+                NoteError::new(format!(
+                    "{} would not be a note: its path is excluded ({why}). Pick an id outside the \
+                     excluded folders, or change {}",
+                    item.id,
+                    crate::exclude::IGNORE_FILE
+                )),
+            ));
+        }
         if plan.iter().any(|done| done.id == item.id) {
-            return Err(at(index, NoteError::new(format!("{} appears twice in this call", item.id))));
+            return Err(at(
+                index,
+                NoteError::new(format!("{} appears twice in this call", item.id)),
+            ));
         }
         if path.exists() {
             return Err(at(
                 index,
-                NoteError::new(format!("note already exists: {} (pick another id)", item.id)),
+                NoteError::new(format!(
+                    "note already exists: {} (pick another id)",
+                    item.id
+                )),
             ));
         }
         let old = match item.supersedes.filter(|old| !old.is_empty()) {
@@ -275,10 +301,15 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
     }
     let mut marked: Vec<(&Path, &[u8])> = Vec::new();
     for (index, item) in plan.iter().enumerate() {
-        let Some((old_id, old_path, before, after)) = &item.old else { continue };
+        let Some((old_id, old_path, before, after)) = &item.old else {
+            continue;
+        };
         if let Err(err) = meta::write_note_file(old_path, after) {
             undo(&created, &marked, &new_dirs);
-            return Err(at(index, NoteError::new(format!("could not supersede {old_id}: {err}"))));
+            return Err(at(
+                index,
+                NoteError::new(format!("could not supersede {old_id}: {err}")),
+            ));
         }
         marked.push((old_path, before));
     }
@@ -307,8 +338,13 @@ fn plan_supersede(
     if !path.is_file() {
         return Err(fail(format!("no such note: {old}")));
     }
-    if plan.iter().any(|item| item.old.as_ref().is_some_and(|(seen, ..)| seen == old)) {
-        return Err(fail(format!("{old} is superseded by another note in this call")));
+    if plan
+        .iter()
+        .any(|item| item.old.as_ref().is_some_and(|(seen, ..)| seen == old))
+    {
+        return Err(fail(format!(
+            "{old} is superseded by another note in this call"
+        )));
     }
     let before = std::fs::read(&path).map_err(|err| fail(err.to_string()))?;
     let mut note = meta::parse(&meta::read_note_text(&path).map_err(|err| fail(err.message))?);
@@ -420,27 +456,36 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
             }
         }
         let superseded_by = if status == "superseded" {
-            Some(
-                note.get_str("superseded_by")
-                    .unwrap_or("?")
-                    .to_string(),
-            )
+            Some(note.get_str("superseded_by").unwrap_or("?").to_string())
         } else {
             None
         };
         let details = query.details.then(|| Details {
-            author: note.get_str("author").filter(|a| !a.is_empty()).map(str::to_string),
-            updated: note.get_str("updated").filter(|u| !u.is_empty()).map(str::to_string),
+            author: note
+                .get_str("author")
+                .filter(|a| !a.is_empty())
+                .map(str::to_string),
+            updated: note
+                .get_str("updated")
+                .filter(|u| !u.is_empty())
+                .map(str::to_string),
             modified: clock::format_utc(entry.modified.map(clock::epoch_secs).unwrap_or(0)),
         });
         rows.push(Row {
             id: entry.id.clone(),
             kind: note.get_str("kind").unwrap_or("?").to_string(),
-            summary: note.get_str("summary").unwrap_or("").to_string(),
+            summary: note.summary().to_string(),
             status,
             superseded_by,
+            last_section: if note.get_str("kind") == Some(grammar::LOG_KIND) {
+                crate::log::last_heading(&note.body)
+            } else {
+                None
+            },
             details,
-            body: query.bodies.then(|| note.body.trim_end_matches('\n').to_string()),
+            body: query
+                .bodies
+                .then(|| note.body.trim_end_matches('\n').to_string()),
             truncated: false,
         });
     }
@@ -460,7 +505,9 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
 fn cap_bodies(rows: &mut [Row]) {
     let mut left = LS_BODIES_TOTAL;
     for row in rows {
-        let Some(body) = row.body.take() else { continue };
+        let Some(body) = row.body.take() else {
+            continue;
+        };
         let len = body.chars().count();
         let room = LS_BODY_MAX.min(left);
         if room == 0 {
@@ -564,7 +611,10 @@ pub fn replaced_notes(root: &Path, live: &[&str]) -> NoteResult<Vec<Vec<Replaced
         if note.get_str("status") != Some("superseded") {
             continue;
         }
-        if let Some(next) = note.get_str("superseded_by").filter(|next| !next.is_empty()) {
+        if let Some(next) = note
+            .get_str("superseded_by")
+            .filter(|next| !next.is_empty())
+        {
             superseded.insert(entry.id.clone(), (next.to_string(), note));
         }
     }
@@ -628,7 +678,9 @@ pub fn edit_note(root: &Path, note_id: &str, author: &str, change: NoteEdit) -> 
         return Err(NoteError::new("empty author"));
     }
     if change.summary.is_none() && change.body.is_none() && change.tags.is_none() {
-        return Err(NoteError::new("nothing to change: pass summary, body, or tags"));
+        return Err(NoteError::new(
+            "nothing to change: pass summary, body, or tags",
+        ));
     }
     let path = store::note_path(root, note_id)?;
     let mut note = store::load(root, note_id)?;
@@ -667,7 +719,8 @@ pub fn edit_note(root: &Path, note_id: &str, author: &str, change: NoteEdit) -> 
     }
     let today = clock::today();
     note.set("updated", MetaVal::Str(today.clone()));
-    meta::write_note_file(&path, &meta::render(&note)).map_err(|err| NoteError::new(err.to_string()))?;
+    meta::write_note_file(&path, &meta::render(&note))
+        .map_err(|err| NoteError::new(err.to_string()))?;
     Ok(today)
 }
 
@@ -689,104 +742,27 @@ pub fn supersede_note(root: &Path, old: &str, new: &str) -> NoteResult<(String, 
     note.set("status", MetaVal::Str("superseded".into()));
     note.set("superseded_by", MetaVal::Str(new.to_string()));
     note.set("updated", MetaVal::Str(clock::today()));
-    meta::write_note_file(&path, &meta::render(&note)).map_err(|err| NoteError::new(err.to_string()))?;
+    meta::write_note_file(&path, &meta::render(&note))
+        .map_err(|err| NoteError::new(err.to_string()))?;
     Ok((old.to_string(), new.to_string()))
 }
 
+/// Every lint error and warning as `id: message` lines (the CLI's full
+/// output). `lint::lint` has the same issues with their classes.
 pub fn check(root: &Path) -> NoteResult<(Vec<String>, Vec<String>)> {
+    let lint = crate::lint::lint(root, "")?;
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
-    let found = store::iter_notes(root, "")?;
-    let paths: Vec<&Path> = found.iter().map(|(_, path)| path.as_path()).collect();
-    let texts = meta::read_note_texts(&paths);
-    for ((note_id, _), text) in found.iter().zip(texts) {
-        let where_ = format!("{note_id}:");
-        if !grammar::valid_id(note_id) {
-            errors.push(format!(
-                "{where_} invalid id (segments must match {})",
-                grammar::SEGMENT
-            ));
-        }
-        let text = match text {
-            Ok(text) => text,
-            Err(err) => {
-                errors.push(format!("{where_} {err}"));
-                continue;
-            }
-        };
-        let structural = meta::frontmatter_issues(&text);
-        if !structural.is_empty() {
-            let stop = structural.iter().any(|issue| issue.ends_with("frontmatter"));
-            for issue in structural {
-                errors.push(format!("{where_} {issue}"));
-            }
-            if stop {
-                continue;
-            }
-        }
-        let note = meta::parse(&text);
-        if note.get_str("kind").map(|k| KINDS.contains(&k)) != Some(true) {
-            errors.push(format!(
-                "{where_} kind must be one of: {}",
-                grammar::joined(KINDS)
-            ));
-        }
-        match note.get("summary") {
-            Some(MetaVal::Str(summary)) if !summary.trim().is_empty() => {
-                let len = summary.chars().count();
-                if len > SUMMARY_MAX {
-                    errors.push(format!(
-                        "{where_} summary is {len} characters; the limit is {SUMMARY_MAX}"
-                    ));
-                }
-            }
-            _ => errors.push(format!("{where_} missing summary")),
-        }
-        let status_val = note.get("status");
-        let status = status_val.and_then(MetaVal::as_str).unwrap_or("active");
-        let status_known = match status_val {
-            None => true,
-            Some(MetaVal::Str(text)) => STATUSES.contains(&text.as_str()),
-            Some(MetaVal::List(_)) => false,
-        };
-        if !status_known {
-            errors.push(format!(
-                "{where_} status must be one of: {}",
-                grammar::joined(STATUSES)
-            ));
-        } else if status == "superseded" || note.get("superseded_by").is_some() {
-            if let Err(err) = resolve(root, &note_id) {
-                errors.push(format!("{where_} {err}"));
-            }
-        }
-        if let Some(tags) = note.get("tags") {
-            for issue in tag_issues(tags) {
-                errors.push(format!("{where_} {issue}"));
-            }
-        }
-        match note.get("author") {
-            None => warnings.push(format!("{where_} missing author")),
-            Some(MetaVal::Str(author)) if !author.trim().is_empty() => {}
-            _ => errors.push(format!("{where_} empty author")),
-        }
-        match note.get("updated") {
-            None => warnings.push(format!("{where_} missing updated")),
-            Some(MetaVal::Str(updated)) if valid_date(updated) => {}
-            _ => errors.push(format!("{where_} updated must be YYYY-MM-DD")),
-        }
-        let words = grammar::py_words(&note.body);
-        if words == 0 {
-            errors.push(format!("{where_} empty body"));
-        } else if words > WORD_BUDGET {
-            warnings.push(format!(
-                "{where_} body is {words} words; consider splitting (budget {WORD_BUDGET})"
-            ));
+    for issue in &lint.issues {
+        match issue.severity {
+            crate::lint::Severity::Error => errors.push(issue.line()),
+            crate::lint::Severity::Warning => warnings.push(issue.line()),
         }
     }
     Ok((errors, warnings))
 }
 
-fn tag_issues(tags: &MetaVal) -> Vec<String> {
+pub(crate) fn tag_issues(tags: &MetaVal) -> Vec<String> {
     let MetaVal::List(items) = tags else {
         return vec!["tags must be an inline list like [a, b]".to_string()];
     };
@@ -803,14 +779,15 @@ fn tag_issues(tags: &MetaVal) -> Vec<String> {
 }
 
 pub fn format_ls(rows: &[Row]) -> String {
-    let width = rows.iter().map(|row| row.id.chars().count()).max().unwrap_or(0);
+    let width = rows
+        .iter()
+        .map(|row| row.id.chars().count())
+        .max()
+        .unwrap_or(0);
     let mut out = String::new();
     for row in rows {
         let mark = if row.status == "superseded" {
-            format!(
-                " [-> {}]",
-                row.superseded_by.as_deref().unwrap_or("?")
-            )
+            format!(" [-> {}]", row.superseded_by.as_deref().unwrap_or("?"))
         } else if row.status == "draft" {
             " [draft]".to_string()
         } else {
@@ -845,9 +822,15 @@ pub fn format_ls_bodies(rows: &[Row]) -> String {
         if index > 0 {
             out.push('\n');
         }
-        out.push_str(&format!("## {} ({}) \u{2014} {}", row.id, row.kind, row.summary));
+        out.push_str(&format!(
+            "## {} ({}) \u{2014} {}",
+            row.id, row.kind, row.summary
+        ));
         if row.status == "superseded" {
-            out.push_str(&format!(" [-> {}]", row.superseded_by.as_deref().unwrap_or("?")));
+            out.push_str(&format!(
+                " [-> {}]",
+                row.superseded_by.as_deref().unwrap_or("?")
+            ));
         } else if row.status == "draft" {
             out.push_str(" [draft]");
         }
@@ -883,11 +866,8 @@ pub fn format_more(more: usize) -> String {
 
 pub fn format_get(resolved: &Resolved) -> String {
     let kind = resolved.note.get_str("kind").unwrap_or("?");
-    let summary = resolved.note.get_str("summary").unwrap_or("");
-    let mut out = format!(
-        "## {} ({kind}) \u{2014} {summary}\n",
-        resolved.final_id
-    );
+    let summary = resolved.note.summary();
+    let mut out = format!("## {} ({kind}) \u{2014} {summary}\n", resolved.final_id);
     if resolved.chain.len() > 1 {
         out.push_str(&format!("(superseded: {})\n", resolved.chain.join(" -> ")));
     }

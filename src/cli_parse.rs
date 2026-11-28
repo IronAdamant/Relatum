@@ -3,6 +3,8 @@
 use crate::pystr::py_repr;
 
 pub const COMMANDS: &[&str] = &["init", "new", "ls", "get", "supersede", "check"];
+/// Commands Examen did not have.
+pub const EXTRA_COMMANDS: &[&str] = &["mcp", "append", "ready"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -36,12 +38,27 @@ pub enum Command {
     },
     Get {
         ids: Vec<String>,
+        /// `--last N`: for a log, only its last N sections.
+        last: Option<usize>,
     },
     Supersede {
         old: String,
         new: String,
     },
-    Check,
+    Check {
+        summary: bool,
+        json: bool,
+    },
+    /// Add a dated section to a log note.
+    Append {
+        id: String,
+        heading: String,
+        body: Option<String>,
+    },
+    /// One line: can the store be used (C1 readiness).
+    Ready {
+        json: bool,
+    },
     /// Start the stdio MCP server. Same process as the `relatum-mcp` binary.
     Mcp,
 }
@@ -96,9 +113,10 @@ pub fn parse(args: &[String]) -> Parsed {
             message: "the following arguments are required: cmd".to_string(),
         };
     };
-    // `mcp` is not in COMMANDS. Top-level help and the invalid-choice list stay
-    // the six Examen commands so `relatum --help` still matches that CLI.
-    if command != "mcp" && !COMMANDS.contains(&command.as_str()) {
+    // `mcp`, `append` and `ready` are not in COMMANDS. The usage line and the
+    // invalid-choice list stay the six Examen commands; the help names the
+    // others in a closing line.
+    if !EXTRA_COMMANDS.contains(&command.as_str()) && !COMMANDS.contains(&command.as_str()) {
         return Parsed::Fail {
             child: None,
             message: format!(
@@ -198,7 +216,11 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
     let batch = cmd == "new" && values.iter().any(|(name, _)| *name == "--batch");
     if batch {
         // A batch file carries every note's fields; nothing else may be given.
-        let mut clash: Vec<String> = positionals.iter().take(1).map(|_| "id".to_string()).collect();
+        let mut clash: Vec<String> = positionals
+            .iter()
+            .take(1)
+            .map(|_| "id".to_string())
+            .collect();
         clash.extend(
             values
                 .iter()
@@ -225,6 +247,11 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
                 missing.push("ids".to_string());
             }
         }
+        "append" => {
+            if positionals.is_empty() {
+                missing.push("id".to_string());
+            }
+        }
         "supersede" => {
             if positionals.is_empty() {
                 missing.push("old".to_string());
@@ -233,7 +260,7 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
                 missing.push("new".to_string());
             }
         }
-        "check" | "mcp" => {}
+        "check" | "mcp" | "ready" => {}
         _ => {}
     }
     for flag in flags {
@@ -250,7 +277,7 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
 
     let max_pos = match cmd {
         "init" | "ls" => 1,
-        "new" => 1,
+        "new" | "append" => 1,
         "get" => usize::MAX,
         "supersede" => 2,
         _ => 0,
@@ -272,10 +299,17 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
     };
     Ok(match cmd {
         "init" => Command::Init {
-            path: positionals.first().cloned().unwrap_or_else(|| ".".to_string()),
+            path: positionals
+                .first()
+                .cloned()
+                .unwrap_or_else(|| ".".to_string()),
         },
         "new" => Command::New {
-            id: if batch { String::new() } else { positionals.remove(0) },
+            id: if batch {
+                String::new()
+            } else {
+                positionals.remove(0)
+            },
             kind: opt("--kind").unwrap_or_default(),
             summary: opt("--summary").unwrap_or_default(),
             author: opt("--author"),
@@ -305,36 +339,151 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
             details: opt("--details").is_some(),
             bodies: opt("--bodies").is_some(),
         },
-        "get" => Command::Get { ids: positionals },
+        "get" => Command::Get {
+            ids: positionals,
+            last: match opt("--last") {
+                None => None,
+                Some(text) => match text.trim().parse::<usize>() {
+                    Ok(n) if n >= 1 => Some(n),
+                    _ => {
+                        return Err(ChildFail::Message(format!(
+                            "argument --last: expected a number of sections, 1 or more, not {}",
+                            py_repr(&text)
+                        )))
+                    }
+                },
+            },
+        },
+        "append" => Command::Append {
+            id: positionals.remove(0),
+            heading: opt("--heading").unwrap_or_default(),
+            body: opt("--body"),
+        },
+        "ready" => Command::Ready {
+            json: opt("--json").is_some(),
+        },
+        "check" => Command::Check {
+            summary: opt("--summary").is_some(),
+            json: opt("--json").is_some(),
+        },
         "supersede" => Command::Supersede {
             old: positionals.remove(0),
             new: positionals.remove(0),
         },
-        "mcp" => Command::Mcp,
-        _ => Command::Check,
+        _ => Command::Mcp,
     })
 }
 
 fn flags_for(cmd: &str) -> Vec<Flag> {
     match cmd {
         "new" => vec![
-            Flag { name: "--kind", takes: true, required: true },
-            Flag { name: "--summary", takes: true, required: true },
-            Flag { name: "--author", takes: true, required: false },
-            Flag { name: "--tags", takes: true, required: false },
-            Flag { name: "--body", takes: true, required: false },
-            Flag { name: "--supersedes", takes: true, required: false },
-            Flag { name: "--batch", takes: true, required: false },
+            Flag {
+                name: "--kind",
+                takes: true,
+                required: true,
+            },
+            Flag {
+                name: "--summary",
+                takes: true,
+                required: true,
+            },
+            Flag {
+                name: "--author",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--tags",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--body",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--supersedes",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--batch",
+                takes: true,
+                required: false,
+            },
         ],
         "ls" => vec![
-            Flag { name: "--kind", takes: true, required: false },
-            Flag { name: "--tag", takes: true, required: false },
-            Flag { name: "--all", takes: false, required: false },
-            Flag { name: "--limit", takes: true, required: false },
-            Flag { name: "--since", takes: true, required: false },
-            Flag { name: "--details", takes: false, required: false },
-            Flag { name: "--bodies", takes: false, required: false },
+            Flag {
+                name: "--kind",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--tag",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--all",
+                takes: false,
+                required: false,
+            },
+            Flag {
+                name: "--limit",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--since",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--details",
+                takes: false,
+                required: false,
+            },
+            Flag {
+                name: "--bodies",
+                takes: false,
+                required: false,
+            },
         ],
+        "get" => vec![Flag {
+            name: "--last",
+            takes: true,
+            required: false,
+        }],
+        "check" => vec![
+            Flag {
+                name: "--summary",
+                takes: false,
+                required: false,
+            },
+            Flag {
+                name: "--json",
+                takes: false,
+                required: false,
+            },
+        ],
+        "append" => vec![
+            Flag {
+                name: "--heading",
+                takes: true,
+                required: true,
+            },
+            Flag {
+                name: "--body",
+                takes: true,
+                required: false,
+            },
+        ],
+        "ready" => vec![Flag {
+            name: "--json",
+            takes: false,
+            required: false,
+        }],
         _ => Vec::new(),
     }
 }

@@ -42,7 +42,11 @@ pub fn fail(message: &str) -> ! {
 }
 
 pub fn legacy_ref() -> String {
-    for reference in ["pre-rust-python-legacy", "python-legacy", "origin/python-legacy"] {
+    for reference in [
+        "pre-rust-python-legacy",
+        "python-legacy",
+        "origin/python-legacy",
+    ] {
         let found = Command::new("git")
             .args(["rev-parse", "--verify", reference])
             .current_dir(root())
@@ -55,7 +59,9 @@ pub fn legacy_ref() -> String {
             return reference.to_string();
         }
     }
-    fail("Examen 0.3.0 is not available. Fetch it with: git fetch origin tag pre-rust-python-legacy")
+    fail(
+        "Examen 0.3.0 is not available. Fetch it with: git fetch origin tag pre-rust-python-legacy",
+    )
 }
 
 /// Write examen.py and examen_mcp.py from the pre-rust-python-legacy tag (the
@@ -89,7 +95,9 @@ pub fn mkdtemp(prefix: &str) -> PathBuf {
             .map(|time| time.as_nanos() as u64)
             .unwrap_or(0)
             ^ (u64::from(std::process::id()) << 32)
-            ^ SEQ.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            ^ SEQ
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut name = String::from(prefix);
         for _ in 0..8 {
             seed ^= seed << 13;
