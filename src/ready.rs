@@ -102,7 +102,7 @@ fn answer(ready: bool, state: &str, summary: &str, fix: Option<String>) -> Value
         ("version", json::s(prog::VERSION)),
         ("ready", json::bool_val(ready)),
         ("state", json::s(state)),
-        ("summary", json::s(&meta::clip(summary, 157))),
+        ("summary", json::s(&meta::clip(summary, 150))),
         ("fix", fix.map(|fix| json::s(&fix)).unwrap_or(Value::Null)),
     ])
 }
