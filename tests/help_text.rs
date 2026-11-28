@@ -27,6 +27,25 @@ fn expect(prog: &str, args: &[&str], file: &str) {
         "swarmnotes_check_h" => include_str!("fixtures/help/swarmnotes_check_h.txt"),
         other => panic!("unknown fixture {other}"),
     };
+    // Relatum 1.5.0 adds options to get (--last) and check (--summary,
+    // --json) the same way, and closing lines naming the commands Examen did
+    // not have to the top-level help.
+    for (suffix, options) in [
+        ("_get_h", include_str!("fixtures/help/relatum_get_options.txt")),
+        ("_check_h", include_str!("fixtures/help/relatum_check_options.txt")),
+    ] {
+        if file.ends_with(suffix) {
+            let (head, _) = expected.split_once("options:\n").unwrap();
+            let (out_head, out_options) = out.split_once("options:\n").unwrap();
+            assert_eq!(out_head, head, "{file}");
+            assert_eq!(format!("options:\n{out_options}"), options, "{file}");
+            return;
+        }
+    }
+    if ["examen_h", "relatum_h", "swarmnotes_h"].contains(&file) {
+        assert_eq!(out, format!("{expected}{MORE_COMMANDS}"), "{file}");
+        return;
+    }
     if file.ends_with("_ls_h") || file.ends_with("_new_h") {
         // Relatum's ls adds --limit, --since, --details, and --bodies, and
         // its new adds --supersedes and --batch, after the CPython-captured
@@ -49,6 +68,10 @@ fn expect(prog: &str, args: &[&str], file: &str) {
     }
     assert_eq!(out, expected, "{file}");
 }
+
+/// The closing lines of the top-level help (Relatum 1.5.0).
+const MORE_COMMANDS: &str =
+    "\nalso: append (add a dated section to a log note),\n      ready (one line: can the store be used; --json for tools)\n";
 
 #[test]
 fn help_matches_cpython_argparse() {

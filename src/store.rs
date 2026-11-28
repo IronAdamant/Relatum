@@ -1,6 +1,7 @@
 //! `.swarmnotes/` lookup, exclusive create, and directory walks.
 
 use crate::error::{NoteError, NoteResult};
+use crate::exclude::{self, Filter};
 use crate::grammar::{self, DIR_NAME};
 use crate::meta::{self, MetaVal, Note};
 use std::fs;
@@ -83,7 +84,20 @@ pub fn load(root: &Path, note_id: &str) -> NoteResult<Note> {
     if !path.is_file() {
         return Err(NoteError::new(format!("no such note: {note_id}")));
     }
+    if let Some(why) = excluded_id(root, note_id) {
+        return Err(NoteError::new(format!(
+            "no such note: {note_id} (the file is excluded from notes: {why})"
+        )));
+    }
     Ok(meta::parse(&meta::read_note_text(&path)?))
+}
+
+/// Why the note id's file is not a note (`.relatumignore`, a `.not-notes`
+/// marker, or a dot name), or `None` when it is visible.
+pub fn excluded_id(root: &Path, note_id: &str) -> Option<String> {
+    let file = format!("{note_id}.md");
+    let rel: Vec<&str> = file.split('/').collect();
+    Filter::load(root).why_excluded(root, &rel, false)
 }
 
 pub fn iter_notes(root: &Path, scope: &str) -> NoteResult<Vec<(String, PathBuf)>> {
@@ -99,62 +113,105 @@ pub struct Found {
     pub path: PathBuf,
     /// The file's modification time, when the walk was asked for it.
     pub modified: Option<SystemTime>,
+    /// The file's size in bytes, when the walk was asked for it.
+    pub len: Option<u64>,
 }
 
-/// Every `*.md` under a scope, sorted by path. With `timed`, each entry
-/// carries its modification time (free from the directory listing on
-/// Windows, one lstat per file elsewhere).
+/// Every visible `*.md` under a scope, sorted by path. With `timed`, each
+/// entry carries its modification time and size (free from the directory
+/// listing on Windows, one lstat per file elsewhere).
 pub fn walk_notes(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found>> {
     let scope = scope.trim_matches('/');
     let base = py_join(root, scope);
     if !base.is_dir() {
         return Err(NoteError::new(format!("no such scope: {scope}")));
     }
+    let filter = Filter::load(root);
+    let rel: Vec<String> = scope
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_string)
+        .collect();
     let mut files = Vec::new();
-    walk_md(&base, timed, &mut files)?;
+    {
+        let parts: Vec<&str> = rel.iter().map(String::as_str).collect();
+        if !parts.is_empty() && filter.why_excluded(root, &parts, true).is_some() {
+            return Ok(Vec::new());
+        }
+    }
+    let walk = Walk { filter: &filter, timed };
+    walk.dir(&base, &mut rel.clone(), &mut files)?;
     files.sort_by(|a, b| a.0.components().cmp(b.0.components()));
     Ok(files
         .into_iter()
-        .map(|(path, modified)| Found {
+        .map(|(path, stamp)| Found {
             id: note_id_of(root, &path),
             path,
-            modified,
+            modified: stamp.map(|(time, _)| time),
+            len: stamp.map(|(_, len)| len),
         })
         .collect())
 }
 
-fn walk_md(dir: &Path, timed: bool, out: &mut Vec<(PathBuf, Option<SystemTime>)>) -> NoteResult<()> {
-    let entries = fs::read_dir(dir).map_err(|err| NoteError::new(err.to_string()))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| NoteError::new(err.to_string()))?;
-        let name = entry.file_name();
-        let path = entry.path();
-        let ft = entry
-            .file_type()
-            .map_err(|err| NoteError::new(err.to_string()))?;
-        if ft.is_symlink() {
-            if path.is_file() && is_md_name(&name) {
-                let modified = if timed {
-                    fs::metadata(&path).and_then(|meta| meta.modified()).ok()
-                } else {
-                    None
-                };
-                out.push((path, modified));
+type Stamp = Option<(SystemTime, u64)>;
+
+struct Walk<'a> {
+    filter: &'a Filter,
+    timed: bool,
+}
+
+impl Walk<'_> {
+    /// One folder of the store. `rel` is its path from the root. Names
+    /// starting with `.`, folders holding `.not-notes`, and paths matching
+    /// `.relatumignore` are skipped with everything below them.
+    fn dir(&self, dir: &Path, rel: &mut Vec<String>, out: &mut Vec<(PathBuf, Stamp)>) -> NoteResult<()> {
+        if !rel.is_empty() && exclude::has_marker(dir) {
+            return Ok(());
+        }
+        let entries = fs::read_dir(dir).map_err(|err| NoteError::new(err.to_string()))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| NoteError::new(err.to_string()))?;
+            let name = entry.file_name();
+            let text = name.to_string_lossy();
+            if text.starts_with('.') {
+                continue;
             }
-            continue;
-        }
-        if ft.is_dir() {
-            walk_md(&path, timed, out)?;
-        } else if ft.is_file() && is_md_name(&name) {
-            let modified = if timed {
-                entry.metadata().and_then(|meta| meta.modified()).ok()
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|err| NoteError::new(err.to_string()))?;
+            let (is_dir, is_file) = if ft.is_symlink() {
+                (false, path.is_file())
             } else {
-                None
+                (ft.is_dir(), ft.is_file())
             };
-            out.push((path, modified));
+            if !is_dir && !(is_file && is_md_name(&name)) {
+                continue;
+            }
+            rel.push(text.to_string());
+            if !self.filter.is_empty() {
+                let parts: Vec<&str> = rel.iter().map(String::as_str).collect();
+                if self.filter.matching(&parts, is_dir).is_some() {
+                    rel.pop();
+                    continue;
+                }
+            }
+            if is_dir {
+                self.dir(&path, rel, out)?;
+            } else {
+                let stamp = if !self.timed {
+                    None
+                } else if ft.is_symlink() {
+                    fs::metadata(&path).ok().and_then(|meta| Some((meta.modified().ok()?, meta.len())))
+                } else {
+                    entry.metadata().ok().and_then(|meta| Some((meta.modified().ok()?, meta.len())))
+                };
+                out.push((path, stamp));
+            }
+            rel.pop();
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn is_md_name(name: &std::ffi::OsStr) -> bool {
@@ -182,6 +239,13 @@ fn py_join(root: &Path, scope: &str) -> PathBuf {
 
 pub fn create(root: &Path, note_id: &str, note: &Note) -> NoteResult<PathBuf> {
     let path = note_path(root, note_id)?;
+    if let Some(why) = excluded_id(root, note_id) {
+        return Err(NoteError::new(format!(
+            "{note_id} would not be a note: its path is excluded ({why}). Pick an id outside the \
+             excluded folders, or change {}",
+            exclude::IGNORE_FILE
+        )));
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| NoteError::new(err.to_string()))?;
     }

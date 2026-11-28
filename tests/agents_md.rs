@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-const GROUPS: &str = "groups: core, revise, lint, setup";
+const GROUPS: &str = "groups: core, revise, lint, setup, log";
 
 fn project(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -106,14 +106,17 @@ fn instructions(init: &Value) -> String {
     init.get("instructions").and_then(Value::as_str).unwrap().to_string()
 }
 
-/// The instructions lines after the default text.
+/// The instructions lines from the groups line on. The text before it
+/// leaves out tools that are off (1.5.0), so it is not a fixed prefix.
 fn tail(init: &Value) -> Vec<String> {
-    instructions(init)
-        .strip_prefix(include_str!("fixtures/mcp/instructions_1.4.0.txt"))
-        .unwrap()
-        .lines()
-        .map(str::to_string)
-        .collect()
+    let text = instructions(init);
+    match text.find("Tool groups on:") {
+        Some(at) => text[at..].lines().map(str::to_string).collect(),
+        None => {
+            assert_eq!(text, include_str!("fixtures/mcp/instructions_1.5.0.txt"));
+            Vec::new()
+        }
+    }
 }
 
 fn strings(items: &[&str]) -> Vec<String> {
@@ -182,7 +185,7 @@ fn no_block_keeps_the_default_surface() {
         assert_eq!(json::write_compact(tools_cap), r#"{"listChanged":true}"#);
         let (notes, names) = session.tools();
         assert!(notes.is_empty());
-        assert_eq!(names, strings(&["init", "ls", "get", "new", "edit", "supersede", "check"]));
+        assert_eq!(names, strings(&["init", "ls", "get", "new", "edit", "supersede", "check", "append"]));
         drop(session);
         let _ = fs::remove_dir_all(dir);
     }
@@ -199,9 +202,9 @@ fn the_block_shapes_the_surface_from_the_store_root() {
     let init = session.initialize();
     assert_eq!(
         tail(&init),
-        strings(&["Tool groups on: core, revise. Off: lint, setup. To change them, add a line such as \"relatum: disable lint\" to an agent-tools block in AGENTS.md."])
+        strings(&["Tool groups on: core, revise, log. Off: lint, setup. To change them, add a line such as \"relatum: disable lint\" to an agent-tools block in AGENTS.md."])
     );
-    assert_eq!(session.tools().1, strings(&["ls", "get", "new", "edit", "supersede"]));
+    assert_eq!(session.tools().1, strings(&["ls", "get", "new", "edit", "supersede", "append"]));
     assert_eq!(
         session.call_text("relatum_check"),
         "tool \"relatum_check\" is disabled (group \"lint\") by AGENTS.md (agent-tools line \"relatum: disable\"); remove \"lint\" from that line to enable"
@@ -216,7 +219,7 @@ fn the_block_shapes_the_surface_from_the_store_root() {
     let store = dir.join(".swarmnotes");
     let mut session = Session::start(&elsewhere, &[("SWARMNOTES_DIR", store.to_str().unwrap())]);
     session.initialize();
-    assert_eq!(session.tools().1, strings(&["ls", "get", "new", "edit", "supersede"]));
+    assert_eq!(session.tools().1, strings(&["ls", "get", "new", "edit", "supersede", "append"]));
     drop(session);
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(elsewhere);
@@ -232,7 +235,7 @@ fn env_overrides_the_file_per_key() {
         // RELATUM_DISABLE replaces the file's disable line, not its tools line.
         (&[("RELATUM_DISABLE", "lint")], &["ls", "get", "new"]),
         // RELATUM_TOOLS replaces the file's tools line; the file's disable still applies.
-        (&[("RELATUM_TOOLS", "all")], &["init", "ls", "get", "new", "check"]),
+        (&[("RELATUM_TOOLS", "all")], &["init", "ls", "get", "new", "check", "append"]),
         // Both set: the file is not used.
         (&[("RELATUM_TOOLS", "revise"), ("RELATUM_DISABLE", "relatum_edit")], &["ls", "get", "new", "supersede"]),
     ];
@@ -257,13 +260,13 @@ fn file_mistakes_are_warnings_not_failures() {
     assert_eq!(
         tail(&init),
         strings(&[
-            "Tool groups on: core, revise, lint. Off: setup. To change them, add a line such as \"relatum: disable lint\" to an agent-tools block in AGENTS.md.",
+            "Tool groups on: core, revise, lint, log. Off: setup. To change them, add a line such as \"relatum: disable lint\" to an agent-tools block in AGENTS.md.",
             &format!("AGENTS.md agent-tools: unknown group \"lokcs\" for relatum; {GROUPS}"),
             &format!("AGENTS.md agent-tools: group \"core\" is always on and cannot be disabled (\"core\") for relatum; {GROUPS}"),
         ])
     );
     // The bad lines are ignored; the good one applies.
-    assert_eq!(session.tools().1, strings(&["ls", "get", "new", "edit", "supersede", "check"]));
+    assert_eq!(session.tools().1, strings(&["ls", "get", "new", "edit", "supersede", "check", "append"]));
     drop(session);
     let _ = fs::remove_dir_all(dir);
 }
@@ -273,23 +276,23 @@ fn editing_the_block_mid_session_notifies_and_applies() {
     let dir = project("live");
     let mut session = Session::start(&dir, &[]);
     session.initialize();
-    let all = strings(&["init", "ls", "get", "new", "edit", "supersede", "check"]);
+    let all = strings(&["init", "ls", "get", "new", "edit", "supersede", "check", "append"]);
     assert_eq!(session.tools(), (vec![], all.clone()));
 
     agents_md(&dir, "relatum: disable revise\n");
     let (notes, names) = session.tools();
     assert_eq!(notes, strings(&["notifications/tools/list_changed"]));
-    assert_eq!(names, strings(&["init", "ls", "get", "new", "check"]));
+    assert_eq!(names, strings(&["init", "ls", "get", "new", "check", "append"]));
 
     // A change that leaves the same tools on (a comment) sends nothing.
     agents_md(&dir, "# one agent works here\nrelatum: disable revise\n");
-    assert_eq!(session.tools(), (vec![], strings(&["init", "ls", "get", "new", "check"])));
+    assert_eq!(session.tools(), (vec![], strings(&["init", "ls", "get", "new", "check", "append"])));
 
     // Any request notices, not just tools/list.
     agents_md(&dir, "relatum: disable revise, lint\n");
     let (notes, _) = session.request("ping", "{}");
     assert_eq!(notes, strings(&["notifications/tools/list_changed"]));
-    assert_eq!(session.tools(), (vec![], strings(&["init", "ls", "get", "new"])));
+    assert_eq!(session.tools(), (vec![], strings(&["init", "ls", "get", "new", "append"])));
 
     fs::remove_file(dir.join("AGENTS.md")).unwrap();
     assert_eq!(session.tools(), (strings(&["notifications/tools/list_changed"]), all));

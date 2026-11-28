@@ -1,8 +1,8 @@
 //! Note commands shared by the CLI and the MCP tools.
 
-use crate::clock::{self, valid_date};
+use crate::clock;
 use crate::error::{NoteError, NoteResult};
-use crate::grammar::{self, KINDS, STATUSES, SUMMARY_MAX, WORD_BUDGET};
+use crate::grammar::{self, KINDS, SUMMARY_MAX};
 use crate::meta::{self, MetaVal, Note};
 use crate::pystr::py_repr;
 use crate::store;
@@ -15,6 +15,8 @@ pub struct Row {
     pub summary: String,
     pub status: String,
     pub superseded_by: Option<String>,
+    /// For a log: the heading of its last section.
+    pub last_section: Option<String>,
     /// Filled only when `LsQuery::details` is set.
     pub details: Option<Details>,
     /// Filled only when `LsQuery::bodies` is set: the body, cut to fit the
@@ -166,7 +168,8 @@ fn prepare_note(
         )));
     }
     let summary = checked_summary(summary)?;
-    if body.trim().is_empty() {
+    // A log may start empty: its sections come from append.
+    if body.trim().is_empty() && kind != grammar::LOG_KIND {
         return Err(NoteError::new(
             "empty body (pass --body or pipe text on stdin)",
         ));
@@ -436,9 +439,14 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
         rows.push(Row {
             id: entry.id.clone(),
             kind: note.get_str("kind").unwrap_or("?").to_string(),
-            summary: note.get_str("summary").unwrap_or("").to_string(),
+            summary: note.summary().to_string(),
             status,
             superseded_by,
+            last_section: if note.get_str("kind") == Some(grammar::LOG_KIND) {
+                crate::log::last_heading(&note.body)
+            } else {
+                None
+            },
             details,
             body: query.bodies.then(|| note.body.trim_end_matches('\n').to_string()),
             truncated: false,
@@ -693,100 +701,22 @@ pub fn supersede_note(root: &Path, old: &str, new: &str) -> NoteResult<(String, 
     Ok((old.to_string(), new.to_string()))
 }
 
+/// Every lint error and warning as `id: message` lines (the CLI's full
+/// output). `lint::lint` has the same issues with their classes.
 pub fn check(root: &Path) -> NoteResult<(Vec<String>, Vec<String>)> {
+    let lint = crate::lint::lint(root, "")?;
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
-    let found = store::iter_notes(root, "")?;
-    let paths: Vec<&Path> = found.iter().map(|(_, path)| path.as_path()).collect();
-    let texts = meta::read_note_texts(&paths);
-    for ((note_id, _), text) in found.iter().zip(texts) {
-        let where_ = format!("{note_id}:");
-        if !grammar::valid_id(note_id) {
-            errors.push(format!(
-                "{where_} invalid id (segments must match {})",
-                grammar::SEGMENT
-            ));
-        }
-        let text = match text {
-            Ok(text) => text,
-            Err(err) => {
-                errors.push(format!("{where_} {err}"));
-                continue;
-            }
-        };
-        let structural = meta::frontmatter_issues(&text);
-        if !structural.is_empty() {
-            let stop = structural.iter().any(|issue| issue.ends_with("frontmatter"));
-            for issue in structural {
-                errors.push(format!("{where_} {issue}"));
-            }
-            if stop {
-                continue;
-            }
-        }
-        let note = meta::parse(&text);
-        if note.get_str("kind").map(|k| KINDS.contains(&k)) != Some(true) {
-            errors.push(format!(
-                "{where_} kind must be one of: {}",
-                grammar::joined(KINDS)
-            ));
-        }
-        match note.get("summary") {
-            Some(MetaVal::Str(summary)) if !summary.trim().is_empty() => {
-                let len = summary.chars().count();
-                if len > SUMMARY_MAX {
-                    errors.push(format!(
-                        "{where_} summary is {len} characters; the limit is {SUMMARY_MAX}"
-                    ));
-                }
-            }
-            _ => errors.push(format!("{where_} missing summary")),
-        }
-        let status_val = note.get("status");
-        let status = status_val.and_then(MetaVal::as_str).unwrap_or("active");
-        let status_known = match status_val {
-            None => true,
-            Some(MetaVal::Str(text)) => STATUSES.contains(&text.as_str()),
-            Some(MetaVal::List(_)) => false,
-        };
-        if !status_known {
-            errors.push(format!(
-                "{where_} status must be one of: {}",
-                grammar::joined(STATUSES)
-            ));
-        } else if status == "superseded" || note.get("superseded_by").is_some() {
-            if let Err(err) = resolve(root, &note_id) {
-                errors.push(format!("{where_} {err}"));
-            }
-        }
-        if let Some(tags) = note.get("tags") {
-            for issue in tag_issues(tags) {
-                errors.push(format!("{where_} {issue}"));
-            }
-        }
-        match note.get("author") {
-            None => warnings.push(format!("{where_} missing author")),
-            Some(MetaVal::Str(author)) if !author.trim().is_empty() => {}
-            _ => errors.push(format!("{where_} empty author")),
-        }
-        match note.get("updated") {
-            None => warnings.push(format!("{where_} missing updated")),
-            Some(MetaVal::Str(updated)) if valid_date(updated) => {}
-            _ => errors.push(format!("{where_} updated must be YYYY-MM-DD")),
-        }
-        let words = grammar::py_words(&note.body);
-        if words == 0 {
-            errors.push(format!("{where_} empty body"));
-        } else if words > WORD_BUDGET {
-            warnings.push(format!(
-                "{where_} body is {words} words; consider splitting (budget {WORD_BUDGET})"
-            ));
+    for issue in &lint.issues {
+        match issue.severity {
+            crate::lint::Severity::Error => errors.push(issue.line()),
+            crate::lint::Severity::Warning => warnings.push(issue.line()),
         }
     }
     Ok((errors, warnings))
 }
 
-fn tag_issues(tags: &MetaVal) -> Vec<String> {
+pub(crate) fn tag_issues(tags: &MetaVal) -> Vec<String> {
     let MetaVal::List(items) = tags else {
         return vec!["tags must be an inline list like [a, b]".to_string()];
     };
@@ -883,7 +813,7 @@ pub fn format_more(more: usize) -> String {
 
 pub fn format_get(resolved: &Resolved) -> String {
     let kind = resolved.note.get_str("kind").unwrap_or("?");
-    let summary = resolved.note.get_str("summary").unwrap_or("");
+    let summary = resolved.note.summary();
     let mut out = format!(
         "## {} ({kind}) \u{2014} {summary}\n",
         resolved.final_id

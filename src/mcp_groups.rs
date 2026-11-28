@@ -13,6 +13,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     ("revise", &["edit", "supersede"]),
     ("lint", &["check"]),
     ("setup", &["init"]),
+    ("log", &["append"]),
 ];
 
 const CORE: &str = "core";

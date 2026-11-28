@@ -1,0 +1,9 @@
+add a dated section to a log note (kind: log); the body comes from --body or stdin
+
+positional arguments:
+  id
+
+options:
+  -h, --help         show this help message and exit
+  --heading HEADING  one line; the date and time (UTC) are added before it
+  --body BODY

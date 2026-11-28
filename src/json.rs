@@ -46,6 +46,14 @@ impl Value {
             _ => None,
         }
     }
+
+    /// A whole, non-negative number.
+    pub fn as_str_number(&self) -> Option<usize> {
+        match self {
+            Value::Number(text) => text.parse().ok(),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]

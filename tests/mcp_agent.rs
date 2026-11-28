@@ -68,7 +68,7 @@ fn is_error(result: &Value) -> bool {
 
 #[test]
 fn tool_descriptions_carry_no_docstring_indentation() {
-    let tools = relatum::mcp_schema::tools();
+    let tools = relatum::mcp_schema::tools(&|_| true);
     for tool in tools.as_array().unwrap() {
         let description = tool.get("description").and_then(Value::as_str).unwrap();
         for line in description.lines() {
@@ -118,7 +118,7 @@ fn errors_name_the_next_step() {
         assert!(is_error(&results[i]), "call {i}: {}", text(&results[i]));
         assert!(text(&results[i]).contains(needle), "call {i}: {}", text(&results[i]));
     };
-    expect_error(0, "Call relatum_init to create one there");
+    expect_error(0, "relatum_new with your first note creates the store there, or relatum_init creates it empty");
     assert!(text(&results[0]).contains("SWARMNOTES_DIR"));
     assert!(!is_error(&results[1]));
     expect_error(2, "no such scope: work/a. Nothing is written there yet; relatum_new with an id like work/a/<slug> creates it.");
@@ -244,7 +244,7 @@ fn edit_corrects_own_live_notes_and_points_elsewhere_otherwise() {
 /// the error gives the length and the limit.
 #[test]
 fn summary_limit_is_200_in_schema_and_errors() {
-    let tools = relatum::mcp_schema::tools();
+    let tools = relatum::mcp_schema::tools(&|_| true);
     for name in ["relatum_new", "relatum_edit"] {
         let tool = tools.as_array().unwrap().iter()
             .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name)).unwrap();
@@ -285,8 +285,11 @@ fn summary_limit_is_200_in_schema_and_errors() {
         format!("---\nkind: context\nsummary: {}\nauthor: a\nupdated: 2026-11-06\n---\n\nb\n", sum(201)),
     )
     .unwrap();
-    let results = session(&dir, &[("relatum_check", "{}")]);
+    let results = session(&dir, &[("relatum_check", r#"{"full":true}"#), ("relatum_check", "{}")]);
     assert!(text(&results[0]).contains("m5/a/long: summary is 201 characters; the limit is 200"), "{}", text(&results[0]));
+    // The default answer is the summary: the class, its count, and an example with the cause.
+    assert!(text(&results[1]).contains(r#""class":"summary too long","severity":"error","count":1"#), "{}", text(&results[1]));
+    assert!(text(&results[1]).contains(r#"{"id":"m5/a/long","cause":"summary is 201 characters; the limit is 200"}"#), "{}", text(&results[1]));
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -347,7 +350,7 @@ fn get_include_superseded_returns_the_replaced_notes() {
 /// tools that matter at a context refresh say so, and so do the instructions.
 #[test]
 fn descriptions_say_when_to_use_notes() {
-    let tools = relatum::mcp_schema::tools();
+    let tools = relatum::mcp_schema::tools(&|_| true);
     let description = |name: &str| -> String {
         tools.as_array().unwrap().iter()
             .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
@@ -358,6 +361,6 @@ fn descriptions_say_when_to_use_notes() {
         assert!(text.contains("handoff") && text.contains("api note"), "{name}: {text}");
     }
     assert!(description("relatum_ls").contains("before grep"));
-    let instructions = relatum::mcp_schema::instructions();
+    let instructions = relatum::mcp_schema::instructions(&|_| true);
     assert!(instructions.contains("before grep") && instructions.contains("handoff") && instructions.contains("api"), "{instructions}");
 }

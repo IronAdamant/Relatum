@@ -160,14 +160,22 @@ fn dispatch(
             out.push_str(&ops::format_more(listing.more));
             Ok(0)
         }
-        Command::Get { ids } => {
+        Command::Get { ids, last } => {
             let root = store::find_root()?;
             let mut failed = false;
             for (index, id) in ids.iter().enumerate() {
                 match ops::resolve(&root, id) {
-                    Ok(resolved) => {
+                    Ok(mut resolved) => {
                         if index > 0 {
                             out.push('\n');
+                        }
+                        let is_log = resolved.note.get_str("kind") == Some(crate::grammar::LOG_KIND);
+                        if let (Some(n), true) = (last, is_log) {
+                            let (tail, total) = crate::log::last_sections(&resolved.note.body, n);
+                            resolved.note.body = format!(
+                                "(last {} of {total} sections)\n{tail}\n",
+                                n.min(total)
+                            );
                         }
                         out.push_str(&ops::format_get(&resolved));
                     }
@@ -185,7 +193,19 @@ fn dispatch(
             out.push_str(&format!("{old} -> {new}\n"));
             Ok(0)
         }
-        Command::Check => {
+        Command::Check { summary, json } if summary || json => {
+            let root = store::find_root()?;
+            let lint = crate::lint::lint(&root, "")?;
+            let value = crate::lint::summary(&lint, &|suffix: &str| Some(prog::shown(suffix)));
+            if json {
+                out.push_str(&crate::json::write_compact(&value));
+                out.push('\n');
+            } else {
+                out.push_str(&crate::lint::summary_text(&value));
+            }
+            Ok(if lint.errors() == 0 { 0 } else { 1 })
+        }
+        Command::Check { .. } => {
             let root = store::find_root()?;
             let (errors, warnings) = ops::check(&root)?;
             for warning in &warnings {
@@ -199,6 +219,32 @@ fn dispatch(
             }
             Ok(if errors.is_empty() { 0 } else { 1 })
         }
+        Command::Append { id, heading, body } => {
+            let body = match body {
+                Some(body) => body,
+                None if stdin_is_tty => String::new(),
+                None => stdin.to_string(),
+            };
+            let root = store::find_root()?;
+            let done = crate::log::append(&root, &id, &heading, &body)?;
+            out.push_str(&format!("{id}: ## {} ({} sections)\n", done.heading, done.sections));
+            Ok(0)
+        }
+        Command::Ready { json } => {
+            let report = crate::ready::report();
+            if json {
+                out.push_str(&crate::json::write_compact(&report));
+                out.push('\n');
+            } else {
+                let text = |key: &str| report.get(key).and_then(crate::json::Value::as_str).unwrap_or("").to_string();
+                out.push_str(&format!("{}\n", text("summary")));
+                let fix = text("fix");
+                if !fix.is_empty() {
+                    out.push_str(&format!("fix: {fix}\n"));
+                }
+            }
+            Ok(0)
+        }
         Command::Mcp => Ok(crate::mcp::serve()),
     }
 }
@@ -209,9 +255,9 @@ pub fn main_from_env(args: &[String], prog_name: &str) -> i32 {
     let needs_stdin = match cli_parse::parse(args) {
         Parsed::Run(Command::New { batch: Some(file), .. }) => file == "-",
         Parsed::Run(Command::New { body: None, .. }) => true,
+        Parsed::Run(Command::Append { body: None, .. }) => true,
         _ => false,
-    };
-    if needs_stdin && !stdin_is_tty {
+    };    if needs_stdin && !stdin_is_tty {
         let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut stdin);
     }
     let (code, out, err) = run(args, prog_name, &stdin, !needs_stdin || stdin_is_tty);

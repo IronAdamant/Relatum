@@ -26,6 +26,8 @@ fn tail(cmd: Option<&str>) -> &'static str {
         Some("supersede") => include_str!("help/supersede.txt"),
         Some("check") => include_str!("help/check.txt"),
         Some("mcp") => include_str!("help/mcp.txt"),
+        Some("append") => include_str!("help/append.txt"),
+        Some("ready") => include_str!("help/ready.txt"),
         _ => "",
     }
 }
@@ -82,9 +84,14 @@ fn parts(cmd: Option<&str>) -> (&'static [&'static str], &'static [&'static str]
             &["[-h]", "[--kind KIND]", "[--tag TAG]", "[--all]"],
             &["[scope]"],
         ),
+        // The usage lines of the six Examen commands stay what CPython
+        // argparse printed; added options are listed under "options:".
         Some("get") => (&["[-h]"], &["ids", "[ids ...]"]),
+        Some("check") => (&["[-h]"], &[]),
+        Some("ready") => (&["[-h]", "[--json]"], &[]),
+        Some("append") => (&["[-h]", "--heading", "HEADING", "[--body BODY]"], &["id"]),
         Some("supersede") => (&["[-h]"], &["old", "new"]),
-        Some("check") | Some("mcp") => (&["[-h]"], &[]),
+        Some("mcp") => (&["[-h]"], &[]),
         _ => (&["[-h]"], &[]),
     }
 }

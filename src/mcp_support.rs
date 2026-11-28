@@ -192,6 +192,8 @@ fn required_of(tool: &str) -> &'static [&'static str] {
         &["old", "new"]
     } else if tool == prog::tool("edit") {
         &["id", "author"]
+    } else if tool == prog::tool("append") {
+        &["id", "heading", "body"]
     } else {
         &[]
     }

@@ -34,6 +34,21 @@ impl Note {
         self.get(key).and_then(MetaVal::as_str)
     }
 
+    /// The summary readers show: `summary`, or `title` when `summary` is
+    /// missing, blank, or a list (FORMAT rule: `title` is a synonym).
+    pub fn summary(&self) -> &str {
+        self.summary_from_title().unwrap_or_else(|| self.get_str("summary").unwrap_or(""))
+    }
+
+    /// `Some(title)` when the summary is taken from `title`.
+    pub fn summary_from_title(&self) -> Option<&str> {
+        let usable = self.get_str("summary").is_some_and(|text| !text.trim().is_empty());
+        if usable {
+            return None;
+        }
+        self.get_str("title").map(str::trim).filter(|text| !text.is_empty())
+    }
+
     pub fn set(&mut self, key: &str, value: MetaVal) {
         if let Some((_, slot)) = self.fields.iter_mut().find(|(k, _)| k == key) {
             *slot = value;
@@ -145,6 +160,74 @@ pub fn parse(text: &str) -> Note {
     let end = text.find("\n---\n").unwrap_or(0);
     let body = text[end + 5..].trim_start_matches('\n').to_string();
     Note { fields, body }
+}
+
+/// Why a note file does not load, or `None` when it does. These are the
+/// rules a second reader of the store (Mem-Harness) applies, so the two
+/// agree on which notes are damaged: a header, `key: value` lines, a kind,
+/// a summary (or `title`), a known status, and a consistent `superseded_by`.
+/// Unknown keys never stop a note from loading.
+pub fn load_problem(text: &str) -> Option<String> {
+    let block = match split_frontmatter(text) {
+        Block::Missing => return Some("no header (the file does not start with a --- line)".into()),
+        Block::Unclosed => return Some("header is not closed (no second --- line)".into()),
+        Block::Closed(block) => block,
+    };
+    for line in block.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if !line.contains(':') {
+            return Some(format!("header line is not key: value: {}", clip(line.trim(), 40)));
+        }
+    }
+    let note = parse(text);
+    if note.get_str("kind").is_none_or(|kind| kind.is_empty()) {
+        return Some("kind is missing".into());
+    }
+    if note.summary().trim().is_empty() {
+        return Some("summary is missing".into());
+    }
+    let status = match note.get("status") {
+        None => "active",
+        Some(MetaVal::Str(text)) => text.as_str(),
+        Some(MetaVal::List(_)) => "[list]",
+    };
+    if !crate::grammar::STATUSES.contains(&status) {
+        return Some(format!(
+            "status `{}` is not active, draft or superseded",
+            clip(status, 20)
+        ));
+    }
+    let target = note.get("superseded_by");
+    if status == "superseded" {
+        match target {
+            Some(MetaVal::Str(next)) if crate::grammar::valid_id(next) => {}
+            Some(MetaVal::Str(next)) if !next.is_empty() => {
+                return Some(format!("superseded_by `{}` is not a note id", clip(next, 60)))
+            }
+            _ => return Some("status is superseded but superseded_by is missing".into()),
+        }
+    } else {
+        let set = match target {
+            Some(MetaVal::Str(next)) => !next.is_empty(),
+            Some(MetaVal::List(items)) => !items.is_empty(),
+            None => false,
+        };
+        if set {
+            return Some(format!("status is {status} but superseded_by is set"));
+        }
+    }
+    None
+}
+
+/// At most `n` characters, with `...` when cut.
+pub fn clip(text: &str, n: usize) -> String {
+    if text.chars().count() <= n {
+        text.to_string()
+    } else {
+        format!("{}...", text.chars().take(n).collect::<String>())
+    }
 }
 
 pub fn frontmatter_issues(text: &str) -> Vec<String> {

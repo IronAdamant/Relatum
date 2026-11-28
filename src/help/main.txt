@@ -11,3 +11,6 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
+
+also: append (add a dated section to a log note),
+      ready (one line: can the store be used; --json for tools)
