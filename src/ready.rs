@@ -30,7 +30,7 @@ pub fn report() -> Value {
                 true,
                 "missing",
                 &format!(
-                    "no {DIR_NAME} store in {here} or above; the first {} creates it",
+                    "no {DIR_NAME} store yet; the first {} creates it (looked in {here} and above)",
                     prog::shown("new")
                 ),
                 None,
