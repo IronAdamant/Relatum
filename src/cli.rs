@@ -76,7 +76,7 @@ fn dispatch(
             };
             let notes = crate::batch::notes_from_json(&items)
                 .map_err(|error| NoteError::new(format!("--batch: {}", error.text)))?;
-            let root = store::find_root()?;
+            let root = root_for_write(err, prog_name)?;
             let added = ops::add_notes(&root, notes, true)
                 .map_err(|error| NoteError::new(format!("{error} (nothing was written)")))?;
             for item in added {
@@ -103,7 +103,7 @@ fn dispatch(
                 None if stdin_is_tty => String::new(),
                 None => stdin.to_string(),
             };
-            let root = store::find_root()?;
+            let root = root_for_write(err, prog_name)?;
             if let Some(old) = supersedes.filter(|old| !old.is_empty()) {
                 let item = ops::NewNote {
                     id,
@@ -261,6 +261,20 @@ fn dispatch(
         }
         Command::Mcp => Ok(crate::mcp::serve()),
     }
+}
+
+/// The store for `new`. With none, it is created where `init` would create
+/// it, the same as the first `relatum_new`, and stderr says so once (stdout
+/// stays the ids written).
+fn root_for_write(err: &mut String, prog_name: &str) -> Result<std::path::PathBuf, NoteError> {
+    let (root, created) = store::root_for_write()?;
+    if let Some(shown) = created {
+        err.push_str(&format!(
+            "{prog_name}: created store {}\n",
+            store::created_text(&shown)
+        ));
+    }
+    Ok(root)
 }
 
 pub fn main_from_env(args: &[String], prog_name: &str) -> i32 {

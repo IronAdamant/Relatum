@@ -674,42 +674,13 @@ fn note(err: NoteError, surface: &Surface) -> InvokeErr {
 /// The store for a write. With none, the first write creates it where
 /// relatum_init would (C5); the second value is its path, to say so once.
 fn root_for_write(surface: &Surface) -> Result<(PathBuf, Option<String>), InvokeErr> {
-    match store::locate() {
-        Ok(Some(root)) => Ok((root, None)),
-        Ok(None) | Err(_) => {
-            let root = create_store().map_err(|err| note(err, surface))?;
-            let shown = canonical_dir(root.clone()).display().to_string();
-            Ok((root, Some(shown)))
-        }
-    }
+    store::root_for_write().map_err(|err| note(err, surface))
 }
 
 fn push_created(pairs: &mut Vec<(&str, Value)>, created: Option<String>) {
     if let Some(shown) = created {
-        pairs.push((
-            "created_store",
-            json::s(&format!(
-                "{shown} (there was no store; it now also holds _shared/report-format)"
-            )),
-        ));
+        pairs.push(("created_store", json::s(&store::created_text(&shown))));
     }
-}
-
-/// Where the first `relatum_new` creates a store when there is none: where
-/// `relatum_init` would (SWARMNOTES_DIR, else .swarmnotes in the working
-/// directory).
-fn create_store() -> Result<PathBuf, NoteError> {
-    let env = std::env::var("SWARMNOTES_DIR").unwrap_or_default();
-    let env = env.trim();
-    let target = if env.is_empty() {
-        crate::mcp_support::store_for_init(".")?
-    } else {
-        std::fs::create_dir_all(env).map_err(|err| {
-            NoteError::new(format!("SWARMNOTES_DIR={env} cannot be created: {err}"))
-        })?;
-        crate::mcp_support::store_for_init(env)?
-    };
-    store::ensure_store(&target)
 }
 
 /// The store, or an error that says what to do: the first relatum_new

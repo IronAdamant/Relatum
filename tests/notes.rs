@@ -83,6 +83,116 @@ fn init_custom_path() {
     assert!(Path::new("nested/.swarmnotes/_shared/report-format.md").is_file());
 }
 
+/// `relatum new` with no store creates it where `init` would, the same as
+/// the first `relatum_new` (1.5.1), and says so once on stderr; stdout is
+/// still only the id.
+#[test]
+fn new_creates_the_store_on_first_use_and_says_so_once() {
+    let created = "(there was no store; it now also holds _shared/report-format)\n";
+    {
+        let _scratch = Scratch::new();
+        let args = [
+            "new",
+            "a",
+            "--kind",
+            "finding",
+            "--summary",
+            "s",
+            "--body",
+            "b",
+        ];
+        let (code, out, err) = run(&args);
+        assert_eq!((code, out.as_str()), (0, "a\n"), "{err}");
+        assert!(err.starts_with("relatum: created store "), "{err}");
+        assert!(err.ends_with(&format!(".swarmnotes {created}")), "{err}");
+        assert!(Path::new(".swarmnotes/_shared/report-format.md").is_file());
+        assert!(note_text("a").contains("summary: s"));
+        let (code, out, err) = run(&[
+            "new",
+            "b",
+            "--kind",
+            "finding",
+            "--summary",
+            "s",
+            "--body",
+            "b",
+        ]);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "b\n", ""));
+        assert_eq!(run(&["check"]).0, 0);
+    }
+    {
+        // SWARMNOTES_DIR names a folder that does not exist yet.
+        let scratch = Scratch::new();
+        let store = scratch.dir.join("elsewhere").join("notes");
+        std::env::set_var("SWARMNOTES_DIR", &store);
+        let (code, out, err) = run(&[
+            "new",
+            "x",
+            "--kind",
+            "finding",
+            "--summary",
+            "s",
+            "--body",
+            "b",
+        ]);
+        assert_eq!((code, out.as_str()), (0, "x\n"), "{err}");
+        assert!(err.ends_with(&format!("notes {created}")), "{err}");
+        assert!(store.join("x.md").is_file());
+        assert!(!Path::new(".swarmnotes").exists());
+    }
+    {
+        let _scratch = Scratch::new();
+        let batch = r#"[{"id": "n/one", "kind": "context", "summary": "s", "body": "b"}]"#;
+        let (code, out, err) = run_in(&["new", "--batch", "-"], batch, false);
+        assert_eq!((code, out.as_str()), (0, "n/one\n"), "{err}");
+        assert!(err.contains("created store "), "{err}");
+        assert!(Path::new(".swarmnotes/n/one.md").is_file());
+    }
+    {
+        let _scratch = Scratch::new();
+        fs::create_dir("old").unwrap();
+        run(&[
+            "new",
+            "old/n",
+            "--kind",
+            "finding",
+            "--summary",
+            "s",
+            "--body",
+            "b",
+        ]);
+        fs::remove_dir_all(".swarmnotes").unwrap();
+        let (code, out, err) = run(&[
+            "new",
+            "fresh",
+            "--kind",
+            "finding",
+            "--summary",
+            "s",
+            "--body",
+            "b",
+            "--supersedes",
+            "old/n",
+        ]);
+        // The new store has no old/n, so the supersede is refused; the store
+        // was still created where init would have made it, as relatum_new does.
+        assert_eq!(code, 1, "{out}{err}");
+        assert!(err.contains("created store "), "{err}");
+        assert!(Path::new(".swarmnotes/_shared/report-format.md").is_file());
+    }
+    {
+        // Reads still need a store: ls has no write to create one with.
+        let _scratch = Scratch::new();
+        let (code, _, err) = run(&["ls"]);
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("`relatum new` with a first note creates it"),
+            "{err}"
+        );
+        assert!(!Path::new(".swarmnotes").exists());
+    }
+}
+
 #[test]
 fn new_get_tags_and_refuse_overwrite() {
     let _scratch = Scratch::new();
@@ -359,7 +469,7 @@ fn ls_filters_and_draft_mark() {
         &relatum::meta::render(&note),
     )
     .unwrap();
-    // draft was set on net/a, but the python test writes a separate note `d`.
+    // draft was set on net/a; this case writes a separate note `d`.
     assert_eq!(
         run(&[
             "new",
@@ -530,7 +640,7 @@ fn get_reports_a_missing_id_and_separates_notes() {
 }
 
 #[test]
-fn check_flags_the_python_suite() {
+fn check_flags_each_lint_problem() {
     {
         let scratch = Scratch::new();
         scratch.init();
@@ -732,7 +842,7 @@ fn prog_name_alias_and_example_store() {
         "relatum"
     );
     assert_eq!(relatum::prog::prog_name("relatum-mcp"), "relatum");
-    assert_eq!(relatum::prog::prog_name("examen.py"), "relatum");
+    assert_eq!(relatum::prog::prog_name("my-notes.py"), "relatum");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/retry-swarm/.swarmnotes");
     let (errors, warnings) = relatum::ops::check(&root).unwrap();
     assert_eq!(
@@ -782,7 +892,7 @@ fn skill_matches_agents_snippet_and_readme_names_the_rename_once() {
         assert!(!readme.contains(banned), "{banned}");
     }
     assert!(readme.contains("| cli startup"));
-    assert!(readme.contains("4044 KB"));
+    assert!(readme.contains("7216 KB"));
 }
 
 #[test]
