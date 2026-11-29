@@ -21,9 +21,17 @@ fn scratch(tag: &str) -> PathBuf {
 
 /// Run one stdio session in `cwd` and return the result of each tools/call.
 fn session(cwd: &Path, calls: &[(&str, &str)]) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_relatum-mcp"))
-        .current_dir(cwd)
-        .env_remove("SWARMNOTES_DIR")
+    session_with(cwd, None, calls)
+}
+
+/// `session` with `SWARMNOTES_DIR` set to `store` (or unset).
+fn session_with(cwd: &Path, store: Option<&Path>, calls: &[(&str, &str)]) -> Vec<Value> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_relatum-mcp"));
+    command.current_dir(cwd).env_remove("SWARMNOTES_DIR");
+    if let Some(store) = store {
+        command.env("SWARMNOTES_DIR", store);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -603,4 +611,77 @@ fn descriptions_say_when_to_use_notes() {
             && instructions.contains("api"),
         "{instructions}"
     );
+}
+
+/// relatum_init's path rules: it creates a store only in the working
+/// directory, at SWARMNOTES_DIR, or in the project folder that holds
+/// SWARMNOTES_DIR, and refuses any other path (including a blank one).
+#[test]
+fn init_creates_a_store_only_where_the_rules_allow() {
+    let dir = scratch("init-rules");
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let path_arg = |path: &Path| {
+        json::write_compact(&json::obj(vec![(
+            "path",
+            json::s(&path.display().to_string()),
+        )]))
+    };
+    let root_of = |result: &Value| {
+        assert!(!is_error(result), "{}", text(result));
+        let root = result
+            .get("structuredContent")
+            .and_then(|s| s.get("result"))
+            .and_then(|r| r.get("root"))
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        PathBuf::from(root)
+    };
+    let same = |left: &Path, right: &Path| {
+        assert_eq!(
+            std::fs::canonicalize(left).unwrap(),
+            std::fs::canonicalize(right).unwrap()
+        );
+    };
+
+    // The working directory.
+    let result = session(&work, &[("relatum_init", r#"{"path": "."}"#)]).remove(0);
+    same(&root_of(&result), &work.join(".swarmnotes"));
+
+    // SWARMNOTES_DIR itself, outside the working directory.
+    let store = dir.join("outside-store");
+    let args = path_arg(&store);
+    let result = session_with(&work, Some(&store), &[("relatum_init", &args)]).remove(0);
+    same(&root_of(&result), &store);
+    assert!(store.join("_shared/report-format.md").is_file());
+
+    // The project folder whose .swarmnotes is SWARMNOTES_DIR.
+    let project = dir.join("project");
+    let store = project.join(".swarmnotes");
+    let args = path_arg(&project);
+    let result = session_with(&work, Some(&store), &[("relatum_init", &args)]).remove(0);
+    same(&root_of(&result), &store);
+
+    // Anything else is refused and nothing is written.
+    for (args, shown) in [
+        (r#"{"path": "nested"}"#, "'nested'"),
+        (r#"{"path": "   "}"#, "'   '"),
+    ] {
+        let result = session(&work, &[("relatum_init", args)]).remove(0);
+        assert!(is_error(&result));
+        let said = text(&result);
+        assert!(
+            said.contains("relatum_init only creates a store in the current working directory ("),
+            "{said}"
+        );
+        assert!(
+            said.ends_with(&format!(
+                "Set SWARMNOTES_DIR to use another store. Refusing {shown}."
+            )),
+            "{said}"
+        );
+    }
+    assert!(!work.join("nested").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
