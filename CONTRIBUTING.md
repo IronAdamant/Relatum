@@ -62,7 +62,11 @@ ru_maxrss, or the peak working set). It prints each median next to the
 figure recorded for this OS in `bench/recorded.txt` (Relatum 1.5.0 on the
 GitHub Actions runners) and exits 1 when a row is over its limit: 3 times
 the recorded time plus 10 ms, or 2 times the recorded memory plus 4096 KB.
-That catches a release that got several times slower, not runner noise.
+That catches a release that got several times slower, not runner noise;
+a row over its limit is measured again, up to three rounds, and keeps its
+best median. The figures are the CI runners': a slower PC, or one whose
+virus scanner checks every new file, can be over them, so judge a local
+run by its trend, and the gate by CI.
 Change a recorded figure only on purpose, and say so in the CHANGELOG.
 
 `init` still writes `author: examen` on `_shared/report-format` (the
