@@ -1,7 +1,9 @@
 # Builds the five release binaries, publishes a GitHub Release with checksums,
-# then publishes the npm packages. A tag push runs the whole workflow.
+# then publishes the npm packages via npm trusted publishing (OIDC).
+# A tag push runs the whole workflow.
 # workflow_dispatch runs only the npm job against an existing release.
-# Nothing in this file runs on a pull request.
+# Nothing in this file runs on a pull request. Do not set NODE_AUTH_TOKEN
+# or NPM_TOKEN on the npm job; a token overrides OIDC and can fail with E404.
 name: Release
 
 on:
@@ -95,7 +97,7 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           repo="${GITHUB_REPOSITORY}"
-          notes="Relatum ${tag}. Verify SHA256SUMS before installing. Binaries: linux x64, linux arm64, macOS x64, macOS arm64, Windows x64. Each archive contains relatum, relatum-mcp, and the swarmnotes alias. npm publish of @iron_adamant/relatum and the five @iron_adamant/relatum-<os>-<arch> packages follows this job and needs the NPM_TOKEN repository secret. Scoped packages are published with --access public."
+          notes="Relatum ${tag}. Verify SHA256SUMS before installing. Binaries: linux x64, linux arm64, macOS x64, macOS arm64, Windows x64. Each archive contains relatum, relatum-mcp, and the swarmnotes alias. npm publish of @iron_adamant/relatum and the five @iron_adamant/relatum-<os>-<arch> packages follows this job via trusted publishing (OIDC) in this workflow file. Scoped packages are published with --access public --provenance."
           if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
             echo "release ${tag} already exists"
             gh release upload "$tag" dist/*.tar.gz dist/SHA256SUMS --repo "$repo" --clobber
@@ -108,24 +110,19 @@ jobs:
     needs: github-release
     if: always() && (github.event_name == 'workflow_dispatch' || needs.github-release.result == 'success')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
-      - name: Require NPM_TOKEN
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${NODE_AUTH_TOKEN}" ]; then
-            echo "NPM_TOKEN is not set. Add it as a repository secret named NPM_TOKEN."
-            echo "Use an npm automation token that can publish @iron_adamant/relatum and the five platform packages."
-            echo "The value is not printed. This job does not skip when the secret is missing."
-            exit 1
-          fi
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           registry-url: https://registry.npmjs.org
           scope: "@iron_adamant"
+      # Node 22 ships npm 10.x. Trusted publishing needs npm >= 11.5.1.
+      - name: Upgrade npm for trusted publishing
+        run: npm install -g npm@^11.5.1 && npm --version
       - uses: actions/download-artifact@v4
         if: github.event_name == 'push'
         with:
@@ -153,14 +150,15 @@ jobs:
           printf '%s\n' "$tag" > dist/release-tag.txt
       - name: Publish platform packages, then the wrapper
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [ -z "${NODE_AUTH_TOKEN}" ]; then
-            echo "NPM_TOKEN is not set. Add it as a repository secret named NPM_TOKEN. The value is not printed."
-            exit 1
+          # setup-node writes an _authToken npmrc entry. A missing or stale
+          # token overrides OIDC and npm then returns E404 on publish.
+          unset NODE_AUTH_TOKEN NPM_TOKEN || true
+          if [ -n "${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "${NPM_CONFIG_USERCONFIG}" ]; then
+            sed -i '/_authToken/d' "${NPM_CONFIG_USERCONFIG}" || true
           fi
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             tag="$(cat dist/release-tag.txt)"
@@ -181,7 +179,10 @@ jobs:
             fi
             # Scoped packages are restricted unless --access public is set.
             # The ./ prefix keeps npm from reading npm/<pkg> as github.com/npm/<pkg>.
-            npm publish --access public "$dir"
+            # repository.url is required for provenance. Set it here so a
+            # workflow_dispatch against an older tag still has the field.
+            npm pkg set repository.type=git repository.url="git+https://github.com/IronAdamant/Relatum.git" --prefix "$dir"
+            npm publish --access public --provenance "$dir"
           }
           # GitHub assets keep the macos names. npm packages use darwin, which is
           # Node's platform id and the os field those packages declare.
