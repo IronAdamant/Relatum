@@ -3,8 +3,17 @@
   "version": "1.5.0",
   "description": "Platform binary for Relatum. Populated by the GitHub Release workflow; not published from a pull request.",
   "license": "MIT",
-  "os": ["darwin"],
-  "cpu": ["x64"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IronAdamant/Relatum.git",
+    "directory": "npm/relatum-darwin-x64"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
   "files": [
     "relatum",
     "relatum-mcp",
