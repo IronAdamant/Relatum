@@ -1,5 +1,5 @@
-//! Help and usage text that matches CPython 3.12 argparse at a pipe width of 80
-//! (formatter width 78). Section text does not depend on the program name.
+//! Help and usage text in argparse's layout at a pipe width of 80 (formatter
+//! width 78), byte for byte what tests/fixtures/help/ records. Section text does not depend on the program name.
 
 const WIDTH: usize = 78;
 
@@ -81,8 +81,9 @@ fn parts(cmd: Option<&str>) -> (&'static [&'static str], &'static [&'static str]
             &["[-h]", "[--kind KIND]", "[--tag TAG]", "[--all]"],
             &["[scope]"],
         ),
-        // The usage lines of the six Examen commands stay what CPython
-        // argparse printed; added options are listed under "options:".
+        // The usage lines of the six original commands never change (the
+        // recorded help and errors print them); added options are listed
+        // under "options:".
         Some("get") => (&["[-h]"], &["ids", "[ids ...]"]),
         Some("check") => (&["[-h]"], &[]),
         Some("ready") => (&["[-h]", "[--json]"], &[]),

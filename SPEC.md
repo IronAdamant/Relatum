@@ -326,7 +326,8 @@ npm packages are `@iron_adamant/relatum` and `@iron_adamant/relatum-<os>-<arch>`
 Tools: `relatum_init`, `relatum_ls`, `relatum_get`, `relatum_new`,
 `relatum_edit`, `relatum_supersede`, `relatum_check`, `relatum_append`.
 The first `relatum_new` with no store creates it where `relatum_init` would
-and returns `created_store`. Before each tool call the server compares the
+and returns `created_store`; the CLI's `relatum new` (also `--batch` and
+`--supersedes`) does the same and says so in one stderr line (1.5.1). Before each tool call the server compares the
 size and time of every note file with the previous call and reads the ones
 that changed; the reply carries `note_problems` (or, for an error, a
 `Note problems:` line) naming each that does not load or loads with lint
@@ -343,7 +344,8 @@ note cannot be edited; replacing a note is a new note plus
 `relatum_supersede`, and the errors say so. `relatum_init` only creates a store in
 the current working directory or at `SWARMNOTES_DIR`. A tool result is a
 JSON object in `structuredContent.result`, repeated as compact JSON text.
-A tool error names the next step: with no store, call `relatum_init` or set
+A tool error names the next step: with no store, write the first note with
+`relatum_new` (it creates the store), or call `relatum_init`, or set
 `SWARMNOTES_DIR`; for a scope with no notes yet, write one with
 `relatum_new`; for an invalid id, the id grammar above; for a
 `relatum_supersede` whose new note does not exist, write it with

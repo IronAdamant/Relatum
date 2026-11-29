@@ -14,7 +14,7 @@ pub fn find_root() -> NoteResult<PathBuf> {
         None => {
             let prog = crate::prog::current_prog();
             Err(NoteError::new(format!(
-                "no {DIR_NAME}/ found (run `{prog} init` or set SWARMNOTES_DIR)"
+                "no {DIR_NAME}/ found (`{prog} new` with a first note creates it; or run `{prog} init`, or set SWARMNOTES_DIR)"
             )))
         }
     }
@@ -279,7 +279,8 @@ pub fn ensure_store(root: &Path) -> NoteResult<PathBuf> {
                 "summary".into(),
                 MetaVal::Str("Shape of the final report every agent returns.".into()),
             ),
-            // Kept as "examen" so init matches Examen 0.3.0 byte for byte.
+            // "examen" is the author this note has always had (the tool's
+            // old name); kept so a new store's seed note never changes.
             ("author".into(), MetaVal::Str("examen".into())),
             ("updated".into(), MetaVal::Str(crate::clock::today())),
         ],
@@ -290,6 +291,40 @@ pub fn ensure_store(root: &Path) -> NoteResult<PathBuf> {
         Err(err) if err.message.contains("already exists") => Ok(root.to_path_buf()),
         Err(err) => Err(err),
     }
+}
+
+/// The store for a write (`relatum new`, `relatum_new`). With none, the
+/// write creates it where `init` would (`SWARMNOTES_DIR`, else
+/// `.swarmnotes/` in the working directory); the second value is then the
+/// new store's path, so the caller can say so once.
+pub fn root_for_write() -> NoteResult<(PathBuf, Option<String>)> {
+    match locate() {
+        Ok(Some(root)) => Ok((root, None)),
+        Ok(None) | Err(_) => {
+            let root = create_default_store()?;
+            let shown = canonical_dir(root.clone()).display().to_string();
+            Ok((root, Some(shown)))
+        }
+    }
+}
+
+/// What a write that created the store says about it, once.
+pub fn created_text(shown: &str) -> String {
+    format!("{shown} (there was no store; it now also holds _shared/report-format)")
+}
+
+fn create_default_store() -> NoteResult<PathBuf> {
+    let env = std::env::var("SWARMNOTES_DIR").unwrap_or_default();
+    let env = env.trim();
+    let target = if env.is_empty() {
+        crate::mcp_support::store_for_init(".")?
+    } else {
+        fs::create_dir_all(env).map_err(|err| {
+            NoteError::new(format!("SWARMNOTES_DIR={env} cannot be created: {err}"))
+        })?;
+        crate::mcp_support::store_for_init(env)?
+    };
+    ensure_store(&target)
 }
 
 pub fn canonical_dir(path: PathBuf) -> PathBuf {

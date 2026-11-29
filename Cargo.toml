@@ -1,10 +1,10 @@
 # Project name. This is the rename point for the crate, the `relatum` CLI,
 # the `{name}-mcp` server binary, and the `{name}_*` MCP tools.
-# `swarmnotes` stays as the legacy CLI alias. `publish` stays false so this
+# `swarmnotes` stays as the old CLI name (an alias). `publish` stays false so this
 # crate is not sent to crates.io. npm packages live under npm/.
 [package]
 name = "relatum"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2021"
 rust-version = "1.83"
 license = "MIT"
@@ -29,14 +29,11 @@ path = "src/main.rs"
 name = "swarmnotes"
 path = "src/main.rs"
 
-# Parity tooling, std only. The frozen Python release on python-legacy is the
-# reference oracle. Run with `cargo run --release --locked --example parity`.
-[[example]]
-name = "parity"
-path = "parity/harness.rs"
-
+# Speed and memory gate, std only: times the release binaries against the
+# figures in bench/recorded.txt. Run with
+# `cargo run --release --locked --example bench -- RELATUM RELATUM_MCP`.
 [[example]]
 name = "bench"
-path = "parity/bench.rs"
+path = "bench/bench.rs"
 # cargo test runs the peak-memory probe's own test.
 test = true

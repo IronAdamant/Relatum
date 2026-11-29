@@ -1,18 +1,15 @@
-//! Measure Examen 0.3.0 against the Relatum release binary on one machine.
+//! Speed and memory gate for the Relatum release binaries. std only.
 //!
-//! Prints a markdown table of medians. Exits 1 if any Rust median is not lower.
-//! The memory row is peak resident memory: VmHWM from /proc on Linux, the
-//! peak working set on Windows, ru_maxrss from wait4 on macOS. On Windows,
-//! point PARITY_PYTHON at a real interpreter: a venv's python.exe is a
-//! launcher that runs Python in a second process.
+//! Times each row on generated stores, prints a markdown table of medians
+//! next to the figures recorded for this OS in `bench/recorded.txt`, and
+//! exits 1 when a row is over its limit (see that file) or when the rows
+//! measured and the rows recorded differ. It starts nothing but the two
+//! binaries it is given. The memory row is peak resident memory: VmHWM from
+//! /proc on Linux, the peak working set on Windows, ru_maxrss from wait4 on
+//! macOS.
 //!
 //! Usage: cargo run --release --locked --example bench -- RELATUM RELATUM_MCP
 
-#[path = "common.rs"]
-mod common;
-
-use common::{extract_legacy, fail, mkdtemp, path_str, python, write_text};
-use relatum::pystr::py_list;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -25,7 +22,101 @@ const RUNS_LARGE: usize = 7;
 const RUNS_BIG: usize = 5;
 const RUNS_MEMORY: usize = 5;
 
-/// A program and its arguments, as the Python list the old script printed.
+/// Every row the bench measures, in table order.
+const ROWS: [&str; 16] = [
+    "cli startup (--help)",
+    "mcp startup + ls round trip",
+    "init empty",
+    "init on large store",
+    "ls small",
+    "get small",
+    "check small",
+    "ls large",
+    "get large",
+    "check large",
+    "new small",
+    "new large",
+    "supersede small",
+    "supersede large",
+    "check big",
+    "memory check big (RSS)",
+];
+
+const MEMORY_ROW: &str = "memory check big (RSS)";
+
+const RECORDED: &str = include_str!("recorded.txt");
+
+/// Print to stderr and exit 1.
+fn fail(message: &str) -> ! {
+    eprintln!("{message}");
+    std::process::exit(1);
+}
+
+/// The column of `recorded.txt` for this OS.
+fn os_column() -> usize {
+    if cfg!(target_os = "linux") {
+        1
+    } else if cfg!(target_os = "macos") {
+        2
+    } else if cfg!(windows) {
+        3
+    } else {
+        fail("bench/recorded.txt has figures for linux, macos and windows only")
+    }
+}
+
+/// `(row, figure)` pairs of `recorded.txt` for one column, in file order.
+fn recorded(text: &str, column: usize) -> Result<Vec<(String, f64)>, String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        if cells.len() != 4 {
+            return Err(format!("recorded.txt: want 4 cells: {line}"));
+        }
+        let figure = cells[column]
+            .parse::<f64>()
+            .map_err(|_| format!("recorded.txt: not a number in: {line}"))?;
+        out.push((cells[0].to_string(), figure));
+    }
+    Ok(out)
+}
+
+/// The most a row may measure before the bench fails.
+fn limit(row: &str, recorded: f64) -> f64 {
+    if row == MEMORY_ROW {
+        recorded * 2.0 + 4096.0
+    } else {
+        recorded * 3.0 + 10.0
+    }
+}
+
+/// A new empty directory under the system temp dir.
+fn mkdtemp(prefix: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0u32.. {
+        let path =
+            std::env::temp_dir().join(format!("{prefix}{}-{stamp}-{attempt}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return path,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => fail(&format!("mkdtemp {}: {err}", path.display())),
+        }
+    }
+    unreachable!()
+}
+
+fn write_text(path: &Path, text: &str) {
+    fs::write(path, text).unwrap_or_else(|err| fail(&format!("{}: {err}", path.display())));
+}
+
+/// A program and its arguments.
 #[derive(Clone)]
 struct Cmd(Vec<String>);
 
@@ -45,16 +136,9 @@ impl Cmd {
         cmd
     }
 
-    fn repr(&self) -> String {
-        py_list(&self.0)
+    fn text(&self) -> String {
+        self.0.join(" ")
     }
-}
-
-struct Row {
-    name: String,
-    py: f64,
-    rs: f64,
-    unit: &'static str,
 }
 
 fn note(i: usize) -> String {
@@ -76,7 +160,7 @@ fn make_store(root: &Path, count: usize) {
     }
 }
 
-/// `statistics.median`: the middle value, or the mean of the two middle values.
+/// The middle value, or the mean of the two middle values.
 fn median(samples: &[f64]) -> f64 {
     if samples.is_empty() {
         fail("no median for empty data");
@@ -102,11 +186,12 @@ fn run_quiet(cmd: &Cmd, cwd: &Path, env: &[(String, String)]) -> i32 {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .unwrap_or_else(|err| fail(&format!("{}: {err}", cmd.repr())))
+        .unwrap_or_else(|err| fail(&format!("{}: {err}", cmd.text())))
         .code()
         .unwrap_or(1)
 }
 
+/// Median of `runs` timed calls, the first (warmup) dropped.
 fn time_call(cmd: &Cmd, cwd: &Path, env: &[(String, String)], runs: usize) -> f64 {
     let mut samples = Vec::new();
     for i in 0..runs {
@@ -114,17 +199,17 @@ fn time_call(cmd: &Cmd, cwd: &Path, env: &[(String, String)], runs: usize) -> f6
         let code = run_quiet(cmd, cwd, env);
         let elapsed = ms_since(start);
         if code != 0 && code != 1 {
-            fail(&format!("{} exited {code}", cmd.repr()));
+            fail(&format!("{} exited {code}", cmd.text()));
         }
-        if i == 0 {
-            continue;
+        if i > 0 {
+            samples.push(elapsed);
         }
-        samples.push(elapsed);
     }
     median(&samples)
 }
 
-fn mcp_round(cmd: &Cmd, cwd: &Path, env: &[(String, String)], tool: &str) -> f64 {
+/// One process start, initialize, and one `relatum_ls` call.
+fn mcp_round(cmd: &Cmd, cwd: &Path, env: &[(String, String)]) -> f64 {
     let start = Instant::now();
     let mut child = cmd
         .command(cwd, env)
@@ -132,7 +217,7 @@ fn mcp_round(cmd: &Cmd, cwd: &Path, env: &[(String, String)], tool: &str) -> f64
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .unwrap_or_else(|err| fail(&format!("{}: {err}", cmd.repr())));
+        .unwrap_or_else(|err| fail(&format!("{}: {err}", cmd.text())));
     let mut stdin = child.stdin.take().expect("stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
     let mut send = |line: &str, expect: bool| {
@@ -157,9 +242,7 @@ fn mcp_round(cmd: &Cmd, cwd: &Path, env: &[(String, String)], tool: &str) -> f64
         false,
     );
     send(
-        &format!(
-            r#"{{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {{"name": "{tool}", "arguments": {{"scope": "b0"}}}}}}"#
-        ),
+        r#"{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "relatum_ls", "arguments": {"scope": "b0"}}}"#,
         true,
     );
     let _ = child.kill();
@@ -167,9 +250,7 @@ fn mcp_round(cmd: &Cmd, cwd: &Path, env: &[(String, String)], tool: &str) -> f64
     ms_since(start)
 }
 
-/// Peak resident set of one run, in kilobytes. Linux samples VmHWM from
-/// /proc while the process runs; Windows reads the exited process's peak
-/// working set; macOS reaps it with wait4 and reads ru_maxrss.
+/// Peak resident set of one run, in kilobytes.
 fn rss_kb(cmd: &Cmd, cwd: &Path, env: &[(String, String)]) -> u64 {
     let child = cmd
         .command(cwd, env)
@@ -177,10 +258,10 @@ fn rss_kb(cmd: &Cmd, cwd: &Path, env: &[(String, String)]) -> u64 {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .unwrap_or_else(|err| fail(&format!("{}: {err}", cmd.repr())));
+        .unwrap_or_else(|err| fail(&format!("{}: {err}", cmd.text())));
     let peak = peak_kb(child);
     if peak == 0 {
-        fail(&format!("no RSS sample for {}", cmd.repr()));
+        fail(&format!("no RSS sample for {}", cmd.text()));
     }
     peak
 }
@@ -316,115 +397,58 @@ fn absolute(arg: &str) -> PathBuf {
     };
     fs::canonicalize(&path)
         .map(|found| {
-            let text = path_str(&found);
+            let text = found.display().to_string();
             PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
         })
         .unwrap_or(path)
 }
 
 struct Bench {
-    py: Cmd,
     rust: Cmd,
     env: Vec<(String, String)>,
     work: PathBuf,
-    rows: Vec<Row>,
+    rows: Vec<(String, f64)>,
 }
 
 impl Bench {
-    fn push(&mut self, name: &str, py: f64, rs: f64, unit: &'static str) {
-        self.rows.push(Row {
-            name: name.to_string(),
-            py,
-            rs,
-            unit,
-        });
-    }
-
-    fn print_last(&self) {
-        let row = self.rows.last().expect("row");
-        println!(
-            "{}: python {:.1} rust {:.1} {}",
-            row.name, row.py, row.rs, row.unit
-        );
+    fn push(&mut self, name: &str, value: f64) {
+        let unit = if name == MEMORY_ROW { "KB" } else { "ms" };
+        println!("{name}: {value:.1} {unit}");
+        self.rows.push((name.to_string(), value));
     }
 
     fn add(&mut self, name: &str, args: &[&str], cwd: &Path, runs: usize) {
-        let py_v = time_call(&self.py.with(args), cwd, &self.env, runs);
-        let rs_v = time_call(&self.rust.with(args), cwd, &self.env, runs);
-        self.push(name, py_v, rs_v, "ms");
-        self.print_last();
+        let value = time_call(&self.rust.with(args), cwd, &self.env, runs);
+        self.push(name, value);
     }
 
-    /// init is measured in a new directory each run, so average the runs here.
+    /// init is measured in a new directory each run.
     fn fresh(&mut self, label: &str, args: &[&str], runs: usize, scale: usize) {
-        let (mut py_samples, mut rs_samples) = (Vec::new(), Vec::new());
+        let mut samples = Vec::new();
         for i in 0..runs {
-            let dpy = self.work.join(format!("{label}-py-{i}"));
-            let drs = self.work.join(format!("{label}-rs-{i}"));
-            fs::create_dir(&dpy).unwrap_or_else(|err| fail(&err.to_string()));
-            fs::create_dir(&drs).unwrap_or_else(|err| fail(&err.to_string()));
+            let dir = self.work.join(format!("{label}-{i}"));
+            fs::create_dir(&dir).unwrap_or_else(|err| fail(&err.to_string()));
             if scale > 0 {
-                make_store(&dpy.join(".swarmnotes"), scale);
-                make_store(&drs.join(".swarmnotes"), scale);
+                make_store(&dir.join(".swarmnotes"), scale);
             }
-            for (cmd, dir, bucket) in [
-                (self.py.with(args), &dpy, &mut py_samples),
-                (self.rust.with(args), &drs, &mut rs_samples),
-            ] {
-                let start = Instant::now();
-                let code = run_quiet(&cmd, dir, &self.env);
-                if code != 0 {
-                    fail(&format!(
-                        "Command {} returned non-zero exit status {code}.",
-                        cmd.repr()
-                    ));
-                }
-                bucket.push(ms_since(start));
+            let cmd = self.rust.with(args);
+            let start = Instant::now();
+            let code = run_quiet(&cmd, &dir, &self.env);
+            if code != 0 {
+                fail(&format!("{} returned exit status {code}", cmd.text()));
+            }
+            if i > 0 {
+                samples.push(ms_since(start));
             }
         }
-        self.push(
-            label,
-            median(&py_samples[1..]),
-            median(&rs_samples[1..]),
-            "ms",
-        );
-        self.print_last();
+        self.push(label, median(&samples));
     }
 
-    fn both(&mut self, label: &str, args: &[&str], cwd: &Path, runs: usize) {
-        let (mut py_samples, mut rs_samples) = (Vec::new(), Vec::new());
-        for i in 0..runs {
-            let mut order = [(self.py.with(args), 0usize), (self.rust.with(args), 1usize)];
-            if i % 2 == 1 {
-                order.reverse();
-            }
-            for (cmd, side) in order {
-                let start = Instant::now();
-                run_quiet(&cmd, cwd, &self.env);
-                if i > 0 {
-                    let bucket = if side == 0 {
-                        &mut py_samples
-                    } else {
-                        &mut rs_samples
-                    };
-                    bucket.push(ms_since(start));
-                }
-            }
-        }
-        self.push(label, median(&py_samples), median(&rs_samples), "ms");
-        self.print_last();
-    }
-
+    /// `new` or `supersede` on a copy of `folder`, a different note each run.
     fn mutating(&mut self, label: &str, kind: &str, folder: &Path, runs: usize) {
-        let py_copy = self.work.join(format!("{label}-py"));
-        let rs_copy = self.work.join(format!("{label}-rs"));
-        for copy in [&py_copy, &rs_copy] {
-            if copy.exists() {
-                fs::remove_dir_all(copy).unwrap_or_else(|err| fail(&err.to_string()));
-            }
-            copytree(folder, copy);
-        }
-        let (mut py_samples, mut rs_samples) = (Vec::new(), Vec::new());
+        let copy = self.work.join(label.replace(' ', "-"));
+        copytree(folder, &copy);
+        let mut samples = Vec::new();
         for i in 0..runs {
             let extra = format!("extra/e{i}");
             let old = format!("b0/n{i}");
@@ -444,48 +468,34 @@ impl Bench {
             } else {
                 vec!["supersede", &old, "live"]
             };
-            let mut order = [
-                (self.py.with(&args), &py_copy, 0usize),
-                (self.rust.with(&args), &rs_copy, 1usize),
-            ];
-            if i % 2 == 1 {
-                order.reverse();
+            let cmd = self.rust.with(&args);
+            let start = Instant::now();
+            let out = cmd
+                .command(&copy, &self.env)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap_or_else(|err| fail(&format!("{}: {err}", cmd.text())));
+            let elapsed = ms_since(start);
+            let code = out.status.code().unwrap_or(1);
+            if code != 0 {
+                fail(&format!(
+                    "{label} {} -> {code} {}",
+                    cmd.text(),
+                    String::from_utf8_lossy(&out.stderr)
+                ));
             }
-            for (cmd, cwd, side) in order {
-                let start = Instant::now();
-                let out = cmd
-                    .command(cwd, &self.env)
-                    .stdin(Stdio::null())
-                    .output()
-                    .unwrap_or_else(|err| fail(&format!("{}: {err}", cmd.repr())));
-                let code = out.status.code().unwrap_or(1);
-                if code != 0 {
-                    fail(&format!(
-                        "{label} {} -> {code} {}",
-                        cmd.repr(),
-                        String::from_utf8_lossy(&out.stderr)
-                    ));
-                }
-                if i > 0 {
-                    let bucket = if side == 0 {
-                        &mut py_samples
-                    } else {
-                        &mut rs_samples
-                    };
-                    bucket.push(ms_since(start));
-                }
+            if i > 0 {
+                samples.push(elapsed);
             }
         }
-        // The first run is already skipped above; the old script dropped one more.
-        self.push(
-            label,
-            median(&py_samples[1..]),
-            median(&rs_samples[1..]),
-            "ms",
-        );
-        self.print_last();
+        self.push(label, median(&samples));
     }
 }
+
+/// Rounds the bench may run. A row over its limit is measured again in the
+/// next round and keeps its best median, so one noisy moment on a shared
+/// runner does not fail the gate; a real slowdown fails every round.
+const ROUNDS: usize = 3;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -494,18 +504,65 @@ fn main() {
     }
     let rust = absolute(&args[0]);
     let rust_mcp = absolute(&args[1]);
-    let python = python();
+    let figures = recorded(RECORDED, os_column()).unwrap_or_else(|err| fail(&err));
+    let listed: Vec<&str> = figures.iter().map(|(name, _)| name.as_str()).collect();
+    if listed != ROWS {
+        fail(&format!(
+            "bench/recorded.txt rows differ.\nrecorded.txt: {listed:?}\nmeasured: {ROWS:?}"
+        ));
+    }
+    let mut best: Vec<f64> = vec![f64::INFINITY; ROWS.len()];
+    let mut over = Vec::new();
+    for round in 1..=ROUNDS {
+        println!("round {round}");
+        let rows = measure(&rust, &rust_mcp);
+        let measured: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        if measured != ROWS {
+            fail(&format!("measured rows differ: {measured:?}"));
+        }
+        for (slot, (_, value)) in best.iter_mut().zip(&rows) {
+            *slot = slot.min(*value);
+        }
+        over = ROWS
+            .iter()
+            .zip(&best)
+            .zip(&figures)
+            .filter(|((name, value), (_, figure))| **value > limit(name, *figure))
+            .map(|((name, _), _)| name.to_string())
+            .collect();
+        if over.is_empty() {
+            break;
+        }
+        println!("over the limit after round {round}: {}", over.join(", "));
+    }
+
+    println!(
+        "\n| Row | recorded 1.5.0 | Relatum {} | limit |",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("|---|---:|---:|---:|");
+    for ((name, value), (_, figure)) in ROWS.iter().zip(&best).zip(&figures) {
+        let most = limit(name, *figure);
+        if *name == MEMORY_ROW {
+            println!("| {name} | {figure:.0} KB | {value:.0} KB | {most:.0} KB |");
+        } else {
+            println!("| {name} | {figure:.1} ms | {value:.1} ms | {most:.1} ms |");
+        }
+    }
+    if !over.is_empty() {
+        println!("OVER THE LIMIT: {}", over.join(", "));
+        std::process::exit(1);
+    }
+}
+
+/// One round: every row once, on fresh stores. Returns `(row, median)`.
+fn measure(rust: &Path, rust_mcp: &Path) -> Vec<(String, f64)> {
     let work = mkdtemp("relatum-bench-");
-    let legacy_dir = work.join("legacy");
-    extract_legacy(&legacy_dir);
-    let legacy = legacy_dir.join("examen.py");
     let mut env: Vec<(String, String)> = std::env::vars().collect();
-    env.retain(|(key, _)| key != "TZ" && key != "PYTHONDONTWRITEBYTECODE");
+    env.retain(|(key, _)| key != "TZ" && key != "SWARMNOTES_DIR");
     env.push(("TZ".into(), "UTC".into()));
-    env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
     let mut bench = Bench {
-        py: Cmd(vec![python.clone(), path_str(&legacy)]),
-        rust: Cmd(vec![path_str(&rust)]),
+        rust: Cmd(vec![rust.display().to_string()]),
         env: env.clone(),
         work: work.clone(),
         rows: Vec::new(),
@@ -527,117 +584,44 @@ fn main() {
         write_text(&base.join(".swarmnotes").join("old.md"), &note(99998));
     }
 
-    let with_env = |extra: &[(&str, String)]| {
-        let mut out = env.clone();
-        for (key, value) in extra {
-            out.retain(|(k, _)| k != key);
-            out.push((key.to_string(), value.clone()));
-        }
-        out
-    };
-    let store = path_str(&small.join(".swarmnotes"));
-    let py_mcp = Cmd(vec![python.clone(), "-m".into(), "examen_mcp".into()]);
-    // Put the legacy dir first and keep any PYTHONPATH the caller set (for
-    // example a site-packages that holds the mcp package).
-    let python_path = match std::env::var_os("PYTHONPATH") {
-        Some(extra) if !extra.is_empty() => std::env::join_paths(
-            std::iter::once(legacy_dir.clone()).chain(std::env::split_paths(&extra)),
-        )
-        .map(|joined| joined.to_string_lossy().to_string())
-        .unwrap_or_else(|_| path_str(&legacy_dir)),
-        _ => path_str(&legacy_dir),
-    };
-    let mcp_env = with_env(&[
-        ("PYTHONPATH", python_path),
-        ("SWARMNOTES_DIR", store.clone()),
-    ]);
-    let rs_env = with_env(&[("SWARMNOTES_DIR", store)]);
-    let rs_mcp = Cmd(vec![path_str(&rust_mcp)]);
-    let (mut py_samples, mut rs_samples) = (Vec::new(), Vec::new());
+    let mut mcp_env = env.clone();
+    mcp_env.push((
+        "SWARMNOTES_DIR".into(),
+        small.join(".swarmnotes").display().to_string(),
+    ));
+    let mcp = Cmd(vec![rust_mcp.display().to_string()]);
+    let mut samples = Vec::new();
     for i in 0..RUNS_SMALL {
-        let mut order = [
-            (&py_mcp, &mcp_env, "examen_ls", 0usize),
-            (&rs_mcp, &rs_env, "relatum_ls", 1usize),
-        ];
-        if i % 2 == 1 {
-            order.reverse();
-        }
-        for (cmd, menv, tool, side) in order {
-            let elapsed = mcp_round(cmd, &small, menv, tool);
-            if i > 0 {
-                let bucket = if side == 0 {
-                    &mut py_samples
-                } else {
-                    &mut rs_samples
-                };
-                bucket.push(elapsed);
-            }
+        let elapsed = mcp_round(&mcp, &small, &mcp_env);
+        if i > 0 {
+            samples.push(elapsed);
         }
     }
-    let (py_m, rs_m) = (median(&py_samples), median(&rs_samples));
-    bench.push("mcp startup + ls round trip", py_m, rs_m, "ms");
-    println!("mcp: python {py_m:.1} rust {rs_m:.1} ms");
+    bench.push("mcp startup + ls round trip", median(&samples));
 
     bench.fresh("init empty", &["init"], RUNS_SMALL, 0);
     bench.fresh("init on large store", &["init"], RUNS_SMALL, 2000);
 
     for (label, folder, runs) in [("small", &small, RUNS_SMALL), ("large", &large, RUNS_LARGE)] {
-        bench.both(&format!("ls {label}"), &["ls"], folder, runs);
-        bench.both(&format!("get {label}"), &["get", "b0/n0"], folder, runs);
-        bench.both(&format!("check {label}"), &["check"], folder, runs);
+        bench.add(&format!("ls {label}"), &["ls"], folder, runs);
+        bench.add(&format!("get {label}"), &["get", "b0/n0"], folder, runs);
+        bench.add(&format!("check {label}"), &["check"], folder, runs);
     }
 
     bench.mutating("new small", "new", &small, RUNS_SMALL);
     bench.mutating("new large", "new", &large, RUNS_LARGE);
     bench.mutating("supersede small", "sup", &small, RUNS_SMALL);
     bench.mutating("supersede large", "sup", &large, RUNS_LARGE);
-    bench.both("check big", &["check"], &big, RUNS_BIG);
+    bench.add("check big", &["check"], &big, RUNS_BIG);
 
-    let py_check = bench.py.with(&["check"]);
-    let rs_check = bench.rust.with(&["check"]);
-    let py_rss: Vec<f64> = (0..RUNS_MEMORY)
-        .map(|_| rss_kb(&py_check, &big, &env) as f64)
+    let check = bench.rust.with(&["check"]);
+    let rss: Vec<f64> = (0..RUNS_MEMORY)
+        .map(|_| rss_kb(&check, &big, &env) as f64)
         .collect();
-    let rs_rss: Vec<f64> = (0..RUNS_MEMORY)
-        .map(|_| rss_kb(&rs_check, &big, &env) as f64)
-        .collect();
-    bench.push(
-        "memory check big (RSS)",
-        median(&py_rss),
-        median(&rs_rss),
-        "KB",
-    );
-    let row = bench.rows.last().expect("row");
-    println!("memory: python {:.0} rust {:.0} KB", row.py, row.rs);
-
-    println!(
-        "\n| Row | Python 0.3.0 | Relatum {} |",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!("|---|---:|---:|");
-    let mut slower = Vec::new();
-    for row in &bench.rows {
-        if row.unit == "KB" {
-            println!(
-                "| {} | {:.0} {} | {:.0} {} |",
-                row.name, row.py, row.unit, row.rs, row.unit
-            );
-        } else {
-            println!(
-                "| {} | {:.1} {} | {:.1} {} |",
-                row.name, row.py, row.unit, row.rs, row.unit
-            );
-        }
-        if row.rs.partial_cmp(&row.py) != Some(std::cmp::Ordering::Less) {
-            slower.push(row.name.clone());
-        }
-    }
-    if !slower.is_empty() {
-        println!("NOT FASTER: {}", slower.join(", "));
-        std::process::exit(1);
-    }
+    bench.push(MEMORY_ROW, median(&rss));
+    let _ = fs::remove_dir_all(&work);
+    bench.rows
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,5 +650,23 @@ mod tests {
         let kb = peak_kb(child);
         // Any real process maps at least a few hundred KB and far less than 1 GB.
         assert!((200..1_000_000).contains(&kb), "peak {kb} KB");
+    }
+
+    #[test]
+    fn recorded_figures_cover_every_row_on_every_os() {
+        for column in 1..=3 {
+            let figures = recorded(RECORDED, column).unwrap();
+            let names: Vec<&str> = figures.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(names, ROWS, "column {column}");
+            assert!(figures.iter().all(|(_, figure)| *figure > 0.0));
+        }
+    }
+
+    #[test]
+    fn limits_are_loose_but_finite() {
+        assert_eq!(limit("check big", 50.0), 160.0);
+        assert_eq!(limit(MEMORY_ROW, 7000.0), 18096.0);
+        assert!(recorded("a | 1 | x | 3", 2).is_err());
+        assert!(recorded("a | 1 | 2", 1).is_err());
     }
 }

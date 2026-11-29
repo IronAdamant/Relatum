@@ -28,8 +28,8 @@ fn expect(prog: &str, args: &[&str], file: &str) {
         other => panic!("unknown fixture {other}"),
     };
     // Relatum 1.5.0 adds options to get (--last) and check (--summary,
-    // --json) the same way, and closing lines naming the commands Examen did
-    // not have to the top-level help.
+    // --json) the same way, and closing lines naming the commands added after
+    // the original six to the top-level help.
     for (suffix, options) in [
         (
             "_get_h",
@@ -54,10 +54,10 @@ fn expect(prog: &str, args: &[&str], file: &str) {
     }
     if file.ends_with("_ls_h") || file.ends_with("_new_h") {
         // Relatum's ls adds --limit, --since, --details, and --bodies, and
-        // its new adds --supersedes and --batch, after the CPython-captured
+        // its new adds --supersedes and --batch, after the recorded
         // options. The usage line and everything before "options:" stay
-        // byte-for-byte what argparse printed; the options block is
-        // argparse's own output for the extended parser.
+        // byte for byte the recorded text; the options block is recorded
+        // separately for the extended parser.
         let (head, _) = expected
             .split_once(
                 "options:
@@ -94,7 +94,7 @@ const MORE_COMMANDS: &str =
     "\nalso: append (add a dated section to a log note),\n      ready (one line: can the store be used; --json for tools)\n";
 
 #[test]
-fn help_matches_cpython_argparse() {
+fn help_matches_the_recorded_text() {
     for prog in ["examen", "relatum", "swarmnotes"] {
         expect(prog, &["-h"], &format!("{prog}_h"));
         expect(prog, &["--help"], &format!("{prog}_h"));
@@ -105,7 +105,7 @@ fn help_matches_cpython_argparse() {
 }
 
 #[test]
-fn argparse_errors_match_the_observed_cpython_text() {
+fn argument_errors_match_the_recorded_text() {
     let cases = [
         (
             &[][..],

@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.5.1 - 2026-11-29
+
+Relatum no longer uses the old Python implementation (Examen 0.3.0) for
+anything. Relatum is the Rust binary; Examen is frozen, unsupported, and
+not part of this repository.
+
+- **Removed.** The parity harness (`parity/harness.rs`, the `parity`
+  example) that ran Examen side by side with Relatum, its helpers
+  (`parity/common.rs`), and from CI: the Python 3.12 set-up, the fetch of the
+  `pre-rust-python-legacy` tag, `pip install "mcp==2.3.0"`, the Parity step,
+  and the "every row faster than Python" bench gate. `PARITY_PYTHON` is gone.
+  CI no longer needs the full git history.
+- **What still guards behaviour.** The recorded outputs under
+  `tests/fixtures/` (help text, `tools/list`, initialize instructions) and
+  the assertions in `tests/*.rs`. New: `tests/mcp_agent.rs`
+  `init_creates_a_store_only_where_the_rules_allow` (the `relatum_init`
+  path rules the harness used to compare), and `tests/no_legacy.rs`, which
+  fails if a workflow, test, example, benchmark or script starts Python for
+  the old implementation or names the tag it lived on.
+- **What still guards speed.** `bench/bench.rs` (the `bench` example,
+  moved from `parity/`) times only the Relatum binaries and fails a row
+  over its limit against `bench/recorded.txt`, Relatum 1.5.0's figures on
+  the GitHub Actions runners: 3 times the recorded time plus 10 ms, 2 times
+  the recorded peak memory plus 4096 KB. CI runs it on all three systems.
+  The README table now shows those figures instead of a Python comparison.
+- **CLI `relatum new` creates the store.** With no store, `relatum new`
+  (also `--batch` and `--supersedes`) creates it where `relatum init` would
+  (`SWARMNOTES_DIR`, else `.swarmnotes/` in the working directory), the same
+  as the first `relatum_new`, and says so once on stderr:
+  `relatum: created store <path> (there was no store; it now also holds
+  _shared/report-format)`. Stdout is still only the ids. Before, it
+  refused and asked for `relatum init`, kept only to match Examen's CLI.
+  The "no store" error of the reading commands now names `relatum new`
+  first. Test: `tests/notes.rs`
+  `new_creates_the_store_on_first_use_and_says_so_once`.
+
 ## 1.5.0 - 2026-11-29
 
 Fixes from a field report (a store used as a working folder for

@@ -19,19 +19,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Rust
         uses: dtolnay/rust-toolchain@1.83.0
-
-      - name: Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Fetch the Python 0.3.0 tag
-        run: git fetch --force origin tag pre-rust-python-legacy
 
       - name: Test
         run: cargo test --locked
@@ -48,33 +38,10 @@ jobs:
         shell: bash
         run: bash npm/pack-check.sh
 
-      - name: MCP SDK for the parity server
-        run: python -m pip install "mcp==2.3.0"
-
-      - name: Parity
+      - name: Bench (every row within its limit in bench/recorded.txt)
         shell: bash
         run: |
           set -euo pipefail
           ext=""
           if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
-          PARITY_PYTHON=python cargo run --release --locked --example parity -- "target/release/relatum${ext}" "target/release/relatum-mcp${ext}"
-
-      - name: Bench (full table, every row faster)
-        shell: bash
-        run: |
-          set -euo pipefail
-          ext=""
-          if [ "${{ runner.os }}" = "Windows" ]; then ext=".exe"; fi
-          PARITY_PYTHON=python cargo run --release --locked --example bench -- "target/release/relatum${ext}" "target/release/relatum-mcp${ext}" | tee bench.txt
-          ver="$(grep -m 1 '^version = ' Cargo.toml | cut -d '"' -f 2)"
-          grep -qxF "| Row | Python 0.3.0 | Relatum ${ver} |" bench.txt
-          rows=(
-            "cli startup (--help)" "mcp startup + ls round trip" "init empty"
-            "init on large store" "ls small" "get small" "check small" "ls large"
-            "get large" "check large" "new small" "new large" "supersede small"
-            "supersede large" "check big" "memory check big (RSS)"
-          )
-          for row in "${rows[@]}"; do
-            grep -qF "| $row | " bench.txt || { echo "missing row: $row"; exit 1; }
-          done
-          test "$(grep -c '^| ' bench.txt)" -eq $(( ${#rows[@]} + 1 ))
+          cargo run --release --locked --example bench -- "target/release/relatum${ext}" "target/release/relatum-mcp${ext}"
