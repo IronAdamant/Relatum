@@ -1,9 +1,10 @@
-//! Argument parsing that follows CPython 3.12 argparse for this CLI's grammar.
+//! Argument parsing with argparse's rules and error texts for this CLI's
+//! grammar (tests/help_text.rs records them).
 
 use crate::pystr::py_repr;
 
 pub const COMMANDS: &[&str] = &["init", "new", "ls", "get", "supersede", "check"];
-/// Commands Examen did not have.
+/// Commands added after the six original ones.
 pub const EXTRA_COMMANDS: &[&str] = &["mcp", "append", "ready"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +115,7 @@ pub fn parse(args: &[String]) -> Parsed {
         };
     };
     // `mcp`, `append` and `ready` are not in COMMANDS. The usage line and the
-    // invalid-choice list stay the six Examen commands; the help names the
+    // invalid-choice list stay the six original commands; the help names the
     // others in a closing line.
     if !EXTRA_COMMANDS.contains(&command.as_str()) && !COMMANDS.contains(&command.as_str()) {
         return Parsed::Fail {

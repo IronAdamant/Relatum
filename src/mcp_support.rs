@@ -1,4 +1,4 @@
-//! Argument checks and the examen_init path rules.
+//! Argument checks and the `relatum_init` path rules.
 
 use crate::error::NoteError;
 use crate::grammar::DIR_NAME;
@@ -201,7 +201,7 @@ impl Want {
     }
 }
 
-/// Every validation error starts with this. The parity harness relies on it.
+/// Every validation error starts with this.
 pub(crate) const INVALID: &str = "invalid arguments: ";
 
 /// Required arguments of each tool, in schema order.

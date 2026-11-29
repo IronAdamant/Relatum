@@ -1,4 +1,4 @@
-//! Tool list payload. Field order matches the MCP Python SDK's JSON schema.
+//! Tool list payload. Field order is fixed (tests/fixtures/mcp/ records it).
 
 use crate::grammar::SUMMARY_MAX;
 use crate::json::{self, Value};

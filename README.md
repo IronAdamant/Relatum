@@ -139,7 +139,8 @@ model turn, so the tools save turns: `relatum_new` takes `supersedes`
 (replace a note in one call) and `notes` (several notes in one call, all or
 none), and `relatum_ls` takes `include_bodies` (list and read in one call).
 The first `relatum_new` in a project with no store creates it (where
-`relatum_init` would) and says so in its reply. `relatum_ls`, `relatum_get`
+`relatum_init` would) and says so in its reply; so does the CLI's
+`relatum new` (one line on stderr). `relatum_ls`, `relatum_get`
 and `relatum_check` carry `readOnlyHint`. Behind Mem-Harness
 (`MEM_HARNESS=1`) hints name tools with `MEM_HARNESS_TOOL_PREFIX` and leave
 out standalone setup advice; a hint never names a tool that is switched
@@ -238,49 +239,59 @@ note.
 
 ## Benchmarks
 
-Measured on Linux 6.12.94+ x86_64, 4 vCPU, Python 3.12.3 against a Relatum
-1.0.0 release build (rustc 1.83.0). Figures are medians. One warmup run is
-dropped. Python and Relatum alternate which starts first. The small store
-has 30 notes, the large store 2000, and the big check store 8000, each plus
-the report note. `ls`, `get`, and `check` read that store. `new` and
+Relatum 1.5.0 release build on the GitHub Actions runners, medians with
+one warmup run dropped (`bench/recorded.txt`). The small store has 30
+notes, the large store 2000, and the big check store 8000, each plus the
+report note. `ls`, `get`, and `check` read that store. `new` and
 `supersede` run on a copy. The MCP row is one process start, an initialize
-request, and one `ls` call. Memory is the peak resident set (`VmHWM`) of
-`check` on the big store. Lower is better on every row.
+request, and one `ls` call. Memory is the peak resident set of `check` on
+the big store.
 
-| Row | Python 0.3.0 | Relatum 1.0.0 |
-|---|---:|---:|
-| cli startup (`--help`) | 25.9 ms | 0.7 ms |
-| mcp startup + ls round trip | 457.1 ms | 1.4 ms |
-| init empty | 25.0 ms | 1.0 ms |
-| init on large store | 24.7 ms | 0.9 ms |
-| ls small | 26.6 ms | 1.0 ms |
-| get small | 24.8 ms | 0.9 ms |
-| check small | 26.7 ms | 1.0 ms |
-| ls large | 103.2 ms | 9.8 ms |
-| get large | 24.8 ms | 0.9 ms |
-| check large | 118.5 ms | 10.4 ms |
-| new small | 24.9 ms | 0.8 ms |
-| new large | 24.7 ms | 0.9 ms |
-| supersede small | 25.0 ms | 0.9 ms |
-| supersede large | 25.9 ms | 0.8 ms |
-| check big | 402.1 ms | 39.8 ms |
-| memory check big (RSS) | 22940 KB | 4044 KB |
+| Row | Linux | macOS | Windows |
+|---|---:|---:|---:|
+| cli startup (`--help`) | 0.6 ms | 3.5 ms | 6.2 ms |
+| mcp startup + ls round trip | 1.4 ms | 7.0 ms | 10.4 ms |
+| init empty | 0.9 ms | 3.6 ms | 11.0 ms |
+| init on large store | 0.9 ms | 5.9 ms | 7.9 ms |
+| ls small | 0.9 ms | 4.8 ms | 8.5 ms |
+| get small | 0.7 ms | 3.2 ms | 6.7 ms |
+| check small | 1.1 ms | 3.8 ms | 8.5 ms |
+| ls large | 9.2 ms | 25.2 ms | 45.6 ms |
+| get large | 0.8 ms | 3.2 ms | 6.7 ms |
+| check large | 11.8 ms | 40.9 ms | 56.1 ms |
+| new small | 0.8 ms | 6.4 ms | 7.6 ms |
+| new large | 0.9 ms | 6.3 ms | 8.0 ms |
+| supersede small | 0.9 ms | 4.0 ms | 7.3 ms |
+| supersede large | 1.0 ms | 4.4 ms | 7.6 ms |
+| check big | 48.9 ms | 166.5 ms | 185.8 ms |
+| memory check big (RSS) | 7216 KB | 7056 KB | 9124 KB |
 
 `cargo run --release --locked --example bench -- target/release/relatum
-target/release/relatum-mcp` repeats the measurement. It reads the
-`pre-rust-python-legacy` tag.
+target/release/relatum-mcp` measures again and fails when a row is several
+times slower than these figures (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+CI runs it on every pull request.
 
 ## Coming from Examen
 
-Examen 0.3.0 (Python) is frozen at the `pre-rust-python-legacy` tag. Relatum
-reads the same `.swarmnotes/` files and honours `SWARMNOTES_DIR`, with no
-migration. The CLI is `relatum` and the MCP tools are `relatum_*` instead
-of `examen_*`. MCP argument errors are one line that says what to send,
-instead of pydantic's report. The parity harness checks this build
-against Examen; see
-[CONTRIBUTING.md](CONTRIBUTING.md). Changes are in
-[CHANGELOG.md](CHANGELOG.md).
+Relatum is the Rust rewrite of Examen 0.3.0 (Python). Examen is frozen,
+unsupported, and not part of this repository. Relatum reads the same
+`.swarmnotes/` files and honours `SWARMNOTES_DIR`, with no migration. The
+CLI is `relatum` (`swarmnotes` still works) and the MCP tools are
+`relatum_*` instead of `examen_*`. What changed for an Examen user:
 
+- MCP argument errors are one line that says what to send, instead of
+  pydantic's multi-line report.
+- Tool results are compact JSON; tool descriptions say when to use each
+  tool.
+- A summary may be up to 200 characters (Examen: 100) and must be one line.
+- New: `relatum_edit`, `relatum_append` and the `log` kind, `supersedes`
+  and `notes` on `relatum_new`, `include_bodies`, `limit`, `since` and
+  `details` on `relatum_ls`, `last` on `relatum_get`, a summary from
+  `relatum_check`, `relatum ready`, `.relatumignore`, and `--version`.
+- The first `relatum new` or `relatum_new` with no store creates it where
+  `init` would; Examen refused and asked for `init`.
+
+Changes are in [CHANGELOG.md](CHANGELOG.md).
 ## License
 
 MIT. See [LICENSE](LICENSE).
