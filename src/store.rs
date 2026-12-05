@@ -79,6 +79,12 @@ pub fn note_id_of(root: &Path, path: &Path) -> String {
 }
 
 pub fn load(root: &Path, note_id: &str) -> NoteResult<Note> {
+    Ok(meta::parse(&load_text(root, note_id)?))
+}
+
+/// The text of a note file (as `meta::read_note_text` returns it), with the
+/// same checks and errors as `load`.
+pub fn load_text(root: &Path, note_id: &str) -> NoteResult<String> {
     let path = note_path(root, note_id)?;
     if !path.is_file() {
         return Err(NoteError::new(format!("no such note: {note_id}")));
@@ -88,7 +94,7 @@ pub fn load(root: &Path, note_id: &str) -> NoteResult<Note> {
             "no such note: {note_id} (the file is excluded from notes: {why})"
         )));
     }
-    Ok(meta::parse(&meta::read_note_text(&path)?))
+    meta::read_note_text(&path)
 }
 
 /// Why the note id's file is not a note (`.relatumignore`, a `.not-notes`

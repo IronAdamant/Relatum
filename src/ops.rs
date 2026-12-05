@@ -5,6 +5,7 @@ use crate::error::{NoteError, NoteResult};
 use crate::grammar::{self, KINDS, SUMMARY_MAX};
 use crate::meta::{self, MetaVal, Note};
 use crate::pystr::py_repr;
+use crate::stamp;
 use crate::store;
 use std::path::Path;
 
@@ -24,6 +25,9 @@ pub struct Row {
     pub body: Option<String>,
     /// The body was cut or left out; `get` returns it whole.
     pub truncated: bool,
+    /// Filled only when `LsQuery::bodies` is set: the note's stamp (the
+    /// `sha256-c1` stamp of the whole file, whatever the body cut).
+    pub stamp: Option<String>,
 }
 
 /// `ls` with bodies returns at most this many characters of one body. The
@@ -148,9 +152,22 @@ pub fn add_note(
     author: Option<&str>,
     tags: Option<TagsIn>,
 ) -> NoteResult<String> {
+    add_note_stamped(root, note_id, kind, summary, body, author, tags).map(|(id, _)| id)
+}
+
+/// `add_note`, also returning the new note's stamp (of the text written).
+pub fn add_note_stamped(
+    root: &Path,
+    note_id: &str,
+    kind: &str,
+    summary: &str,
+    body: &str,
+    author: Option<&str>,
+    tags: Option<TagsIn>,
+) -> NoteResult<(String, String)> {
     let note = prepare_note(kind, summary, body, author, tags)?;
     store::create(root, note_id, &note)?;
-    Ok(note_id.to_string())
+    Ok((note_id.to_string(), stamp::of_text(&meta::render(&note))))
 }
 
 /// The checks `new` makes before it writes, in the order it makes them.
@@ -211,6 +228,10 @@ pub struct NewNote {
 pub struct Added {
     pub id: String,
     pub superseded: Option<String>,
+    /// The new note's stamp.
+    pub stamp: String,
+    /// The superseded note's stamp after it was marked.
+    pub superseded_stamp: Option<String>,
 }
 
 /// A note `add_notes` will write, checked.
@@ -316,6 +337,8 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
     Ok(plan
         .into_iter()
         .map(|item| Added {
+            stamp: stamp::of_text(&meta::render(&item.note)),
+            superseded_stamp: item.old.as_ref().map(|(.., after)| stamp::of_text(after)),
             id: item.id,
             superseded: item.old.map(|(old, ..)| old),
         })
@@ -439,7 +462,8 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
     let texts = meta::read_note_texts(&paths);
     let mut rows = Vec::new();
     for (entry, text) in found.iter().zip(texts) {
-        let note = meta::parse(&text?);
+        let text = text?;
+        let note = meta::parse(&text);
         let status = note.get_str("status").unwrap_or("active").to_string();
         if status == "superseded" && !query.include_superseded {
             continue;
@@ -487,6 +511,7 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
                 .bodies
                 .then(|| note.body.trim_end_matches('\n').to_string()),
             truncated: false,
+            stamp: query.bodies.then(|| stamp::of_text(&text)),
         });
     }
     let mut more = 0;
@@ -529,11 +554,22 @@ pub struct Resolved {
     pub final_id: String,
     pub note: Note,
     pub chain: Vec<String>,
+    /// The final note's file text, for its stamp.
+    pub text: String,
+}
+
+impl Resolved {
+    /// The stamp of the note at the end of the chain (the note returned):
+    /// the `sha256-c1` stamp of its whole file. Computed, never stored.
+    pub fn stamp(&self) -> String {
+        stamp::of_text(&self.text)
+    }
 }
 
 pub fn resolve(root: &Path, note_id: &str) -> NoteResult<Resolved> {
     let mut chain = vec![note_id.to_string()];
-    let mut note = store::load(root, note_id)?;
+    let mut text = store::load_text(root, note_id)?;
+    let mut note = meta::parse(&text);
     while note.get_str("status") == Some("superseded") {
         let nxt = match note.get("superseded_by") {
             Some(MetaVal::Str(text)) if !text.is_empty() => text.clone(),
@@ -574,7 +610,8 @@ pub fn resolve(root: &Path, note_id: &str) -> NoteResult<Resolved> {
             )));
         }
         chain.push(nxt.clone());
-        note = store::load(root, &nxt)?;
+        text = store::load_text(root, &nxt)?;
+        note = meta::parse(&text);
     }
     if note.get("superseded_by").is_some_and(meta_truthy) {
         return Err(NoteError::new(
@@ -586,6 +623,7 @@ pub fn resolve(root: &Path, note_id: &str) -> NoteResult<Resolved> {
         final_id,
         note,
         chain,
+        text,
     })
 }
 
@@ -671,8 +709,13 @@ pub struct NoteEdit {
 /// A small correction in place (SPEC section 5): new summary, body, or tags
 /// and today's `updated`. Only the note's author may edit it, and only
 /// while it is live. Replacing a note is `supersede`. Returns the date
-/// written to `updated`.
-pub fn edit_note(root: &Path, note_id: &str, author: &str, change: NoteEdit) -> NoteResult<String> {
+/// written to `updated` and the note's new stamp.
+pub fn edit_note(
+    root: &Path,
+    note_id: &str,
+    author: &str,
+    change: NoteEdit,
+) -> NoteResult<(String, String)> {
     let author = author.trim();
     if author.is_empty() {
         return Err(NoteError::new("empty author"));
@@ -719,12 +762,22 @@ pub fn edit_note(root: &Path, note_id: &str, author: &str, change: NoteEdit) -> 
     }
     let today = clock::today();
     note.set("updated", MetaVal::Str(today.clone()));
-    meta::write_note_file(&path, &meta::render(&note))
-        .map_err(|err| NoteError::new(err.to_string()))?;
-    Ok(today)
+    let text = meta::render(&note);
+    meta::write_note_file(&path, &text).map_err(|err| NoteError::new(err.to_string()))?;
+    Ok((today, stamp::of_text(&text)))
 }
 
 pub fn supersede_note(root: &Path, old: &str, new: &str) -> NoteResult<(String, String)> {
+    supersede_note_stamped(root, old, new).map(|(old, new, _)| (old, new))
+}
+
+/// `supersede_note`, also returning the old note's stamp after it was
+/// marked (the only file it writes).
+pub fn supersede_note_stamped(
+    root: &Path,
+    old: &str,
+    new: &str,
+) -> NoteResult<(String, String, String)> {
     if old == new {
         return Err(NoteError::new("a note cannot supersede itself"));
     }
@@ -742,9 +795,9 @@ pub fn supersede_note(root: &Path, old: &str, new: &str) -> NoteResult<(String, 
     note.set("status", MetaVal::Str("superseded".into()));
     note.set("superseded_by", MetaVal::Str(new.to_string()));
     note.set("updated", MetaVal::Str(clock::today()));
-    meta::write_note_file(&path, &meta::render(&note))
-        .map_err(|err| NoteError::new(err.to_string()))?;
-    Ok((old.to_string(), new.to_string()))
+    let text = meta::render(&note);
+    meta::write_note_file(&path, &text).map_err(|err| NoteError::new(err.to_string()))?;
+    Ok((old.to_string(), new.to_string(), stamp::of_text(&text)))
 }
 
 /// Every lint error and warning as `id: message` lines (the CLI's full
@@ -864,12 +917,18 @@ pub fn format_more(more: usize) -> String {
     format!("... {more} more (raise --limit, narrow the scope, or use --since)\n")
 }
 
-pub fn format_get(resolved: &Resolved) -> String {
+/// A note as `get` prints it: the heading, the chain it followed, the
+/// stamp line (if any), then the body.
+pub fn format_get(resolved: &Resolved, stamp_line: Option<&str>) -> String {
     let kind = resolved.note.get_str("kind").unwrap_or("?");
     let summary = resolved.note.summary();
     let mut out = format!("## {} ({kind}) \u{2014} {summary}\n", resolved.final_id);
     if resolved.chain.len() > 1 {
         out.push_str(&format!("(superseded: {})\n", resolved.chain.join(" -> ")));
+    }
+    if let Some(line) = stamp_line {
+        out.push_str(line);
+        out.push('\n');
     }
     out.push_str(resolved.note.body.trim_end_matches('\n'));
     out.push('\n');

@@ -21,6 +21,9 @@ The storage directory stays `.swarmnotes/`.
   Done when: <checkable end condition>
   ```
 - Always include `_shared/report-format` so reports come back short.
+- To pin a note to the version you briefed, write it as `id@stamp`
+  (`Read first: net/retry-decision@sha256-c1:...`), the `stamp` that
+  `relatum_get` returned. A child then learns if it changed after the brief.
 - A running record (a lane's decisions, appended all day) is one `log` note:
   `relatum_append` adds a dated section, and a brief says "read the last
   part of `<id>`" (`relatum_get` with `last: 2`). A log is not a rule.
@@ -32,7 +35,11 @@ The storage directory stays `.swarmnotes/`.
   id. Several notes go in one `relatum_new` call as `notes`.
 
 **When you are spawned (child):**
-- Read every note in "Read first" before doing anything else.
+- Read every note in "Read first" before doing anything else. Pass a
+  pinned `id@stamp` to `relatum_get` as it is. If a note comes back with
+  `changed_since_brief: true`, it was edited or replaced after your brief:
+  work from the version you just read, and tell your parent (or ask, if
+  the change conflicts with your task) before acting on it.
 - You may list your own scope and `_shared` for sibling findings and failed
   attempts. Don't browse other scopes unless told to.
 - Picking work up later? List with `details` and keep the newest
@@ -54,7 +61,7 @@ The storage directory stays `.swarmnotes/`.
 
 ```
 relatum_ls        scope, kind, tag, include_superseded; limit, since, details, include_bodies
-relatum_get       one or more IDs; follows superseded notes; include_superseded; last (logs)
+relatum_get       one or more IDs (id@stamp pins one); follows superseded notes; include_superseded; last (logs); expect
 relatum_new       id, kind, summary, body, author, tags, supersedes; or notes: [...] (the first creates the store)
 relatum_append    id, heading, body (adds a dated section to a log)
 relatum_edit      id, author; summary, body, tags (small fix by the author)
@@ -67,7 +74,7 @@ Otherwise use the CLI (`relatum`; `swarmnotes` is the same command):
 
 ```
 relatum ls [scope] [--kind K] [--tag T] [--all] [--limit N] [--since TIME] [--details] [--bodies]
-relatum get ID [ID...] [--last N]
+relatum get ID[@STAMP] [ID...] [--last N] [--expect STAMP] [--stamp]
 relatum new ID --kind K --summary "..." --author NAME --body "..." [--supersedes OLD]
 relatum new --batch FILE     # JSON array of notes, - for stdin; all or none
 relatum append ID --heading "..." --body "..."

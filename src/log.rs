@@ -53,6 +53,8 @@ pub struct Appended {
     pub heading: String,
     pub sections: usize,
     pub updated: String,
+    /// The log's stamp after the append.
+    pub stamp: String,
 }
 
 /// Add a dated section to the end of a log note. The heading is
@@ -124,6 +126,7 @@ pub fn append(root: &Path, note_id: &str, heading: &str, body: &str) -> NoteResu
         heading: heading_line,
         sections: section_starts(&note.body).len(),
         updated: today,
+        stamp: crate::stamp::of_text(&text),
     })
 }
 

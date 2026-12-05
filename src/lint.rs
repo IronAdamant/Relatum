@@ -223,6 +223,33 @@ pub fn note_issues(
         Some(MetaVal::Str(author)) if !author.trim().is_empty() => {}
         _ => push(Error, "empty author", "empty author".into()),
     }
+    // Where a promoted note came from (Libellus promote writes both).
+    match note.get("source") {
+        None => {}
+        Some(MetaVal::Str(source)) => {
+            if let Some(issue) = crate::stamp::source_issue(source) {
+                push(Error, "bad source", issue);
+            }
+        }
+        Some(MetaVal::List(_)) => push(
+            Error,
+            "bad source",
+            "source must be one <tool>:<reference> pointer, not a list".into(),
+        ),
+    }
+    match note.get("source_stamp") {
+        None => {}
+        Some(MetaVal::Str(stamp)) => {
+            if let Some(issue) = crate::stamp::source_stamp_issue(stamp) {
+                push(Error, "bad source_stamp", issue);
+            }
+        }
+        Some(MetaVal::List(_)) => push(
+            Error,
+            "bad source_stamp",
+            "source_stamp must be one stamp, not a list".into(),
+        ),
+    }
     match note.get("updated") {
         None => push(Warning, "missing updated", "missing updated".into()),
         Some(MetaVal::Str(updated)) if valid_date(updated) => {}
@@ -275,6 +302,8 @@ pub fn fix_for(class: &str, count: usize, tool: &dyn Fn(&str) -> Option<String>)
         "bad tags" => format!("{n} {has} bad tags: write an inline list of slugs, e.g. [net, retry]"),
         "empty author" => format!("{n} {has} an empty author: fill it in or remove the line"),
         "bad updated" => format!("{n} {has} an updated that is not YYYY-MM-DD"),
+        "bad source" => format!("{n} {has} a source that is not a <tool>:<reference> pointer (e.g. libellus:main/retry-q): fix or remove it"),
+        "bad source_stamp" => format!("{n} {has} a source_stamp that is not a Sigillum stamp (sha256-c1:<64 hex>): fix or remove it"),
         "empty body" => format!("{n} {has} no body: write the fact below the header"),
         "long body" => {
             let append = tool("append")

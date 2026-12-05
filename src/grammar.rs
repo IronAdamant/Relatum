@@ -22,6 +22,8 @@ pub const KNOWN_KEYS: &[&str] = &[
     "tags",
     "status",
     "superseded_by",
+    "source",
+    "source_stamp",
 ];
 /// Longest summary, in characters. Raised from 100 in 1.4.0.
 pub const SUMMARY_MAX: usize = 200;

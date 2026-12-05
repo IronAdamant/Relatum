@@ -23,6 +23,8 @@ pub mod ops;
 pub mod prog;
 pub mod pystr;
 pub mod ready;
+pub mod sigillum_core;
+pub mod stamp;
 pub mod store;
 pub mod watch;
 

@@ -70,6 +70,17 @@ CLI and a stdio MCP server over the same files. No service, no account.
   title is the summary, and lint warns); unknown keys are kept and reported
   by lint but never stop a note from loading. Over MCP, the next call after
   a note file changed names it if it no longer loads.
+- Every note has a **stamp**, the Sigillum `sha256-c1` stamp of its file,
+  computed when it is read or written and never stored. `relatum_get`
+  returns it (`relatum get ID --stamp` prints it), and every write reply
+  lists each note written as `relatum:<id>` with its stamp. A brief can pin
+  a note to the version it was written against,
+  `Read first: net/retry-decision@sha256-c1:...`; reading the pinned id
+  returns the note with `changed_since_brief: true` if it was edited or
+  replaced since, so the child knows before acting on it.
+- A note copied in by another tool (Libellus's promote) records where it
+  came from in `source` (`libellus:main/retry-q`) and `source_stamp`; lint
+  checks both.
 - `relatum ready --json` prints one line saying whether the store is usable
   (`ready`, `missing`, `damaged`, with counts or the first cause), for hosts
   such as Mem-Harness.

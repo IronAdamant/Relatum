@@ -123,9 +123,35 @@ inline as `[a, b]`. A `#` comment line is allowed. Fields:
 | `tags`          | no       | inline list of slugs, for filtering                             |
 | `status`        | no       | `active` (default), `draft`, or `superseded`                    |
 | `superseded_by` | no       | ID of the replacing note; required when `status: superseded`    |
+| `source`        | no       | where the note came from: a `<tool>:<reference>` pointer (1.6.0) |
+| `source_stamp`  | no       | the Sigillum stamp of the source when it was copied (1.6.0)      |
 
 Unknown keys, duplicate keys, and a `superseded_by` on a note that is not
 `superseded` are lint errors. Tag slugs match `[a-z0-9][a-z0-9-]*`.
+
+`source` and `source_stamp` are written by another tool that copies a note
+into the store, such as Libellus's promote (`source: libellus:main/retry-q`,
+`source_stamp: sha256-c1:...`, the Libellus note's stamp at promotion).
+Relatum never writes them itself and keeps them when it rewrites a note.
+`source` is `<tool>:<reference>`: the tool a slug (`[a-z0-9][a-z0-9-]*`),
+then `:`, then 1 to 200 characters with no whitespace. `source_stamp` is a
+whole Sigillum stamp (`<scheme>:<64 hex>`, a scheme Sigillum defines). A
+value that is not, or a list, is a lint error; the note still loads.
+
+### Stamps (1.6.0)
+
+A note's **stamp** is the Sigillum `sha256-c1` stamp of its whole file
+(frontmatter and body): `sha256-c1:<64 hex>`. It is computed whenever a tool
+reads or writes the file and never stored in it, so the file is the only
+truth and an edit by hand changes the stamp like any other. `sha256-c1`
+(Sigillum SPEC.md, frozen) ignores a byte order mark, CR LF versus LF, and
+trailing spaces and blank lines; every other change, `updated` included,
+gives a new stamp. Relatum embeds Sigillum's core (`src/sigillum_core.rs`,
+copied unchanged from a Sigillum release and tested against its
+conformance vectors) rather than taking a dependency.
+
+A note's **ref** is `relatum:<id>`, the pointer other tools use for it
+(`libellus:<agent>/<id>`, `file:<path>`, ...).
 
 Since 1.5.0, reading is lenient so a hand-written note with a usable header
 still loads, while lint still reports it:
@@ -202,13 +228,50 @@ Rules for a brief:
 1. **Task** - what to do, in a sentence or two. This is the only part that's
    unique to the child.
 2. **Read first** - the exact note IDs the child must read. The parent decides
-   relevance; children don't have to guess.
+   relevance; children don't have to guess. An ID may be **pinned** to the
+   version the parent briefed by appending `@<stamp>` (1.6.0; see below).
 3. **Your scope** - where the child writes notes, and the subtree it may
    browse for sibling findings.
 4. **Done when** - a checkable end condition.
 
 Never paste a note's body into a brief. If the text is worth sending to more
 than one child, it's worth making it a note.
+
+### Pinned notes (1.6.0)
+
+```
+Read first: _shared/report-format, net/retry-decision@sha256-c1:9f2c...e41a
+```
+
+The stamp is the one `relatum_get` (or `relatum get ID --stamp`) returned
+when the parent read the note, or the `stamp` a write returned. IDs never
+contain `@`, so a reader splits on the last `@`. Pin the notes whose exact
+content the task depends on (a decision, an api); a note the child should
+read as it is when it starts needs no pin.
+
+The child reads a pinned ID as written: `relatum_get` with
+`ids: ["net/retry-decision@sha256-c1:..."]` (or the ID plus `expect`, for
+one ID; or `relatum get ID@STAMP`, or `relatum get ID --expect STAMP`).
+The note is returned as usual, with its current `stamp`. If that differs
+from the pin, the reply also carries `"expected": "<the pin>"` and
+`"changed_since_brief": true` (the CLI prints `(changed since brief: stamp
+..., expected ...)` under the heading). That means the note was edited or
+replaced after the brief was written: the child works from what it just
+read, not from what the brief assumed, and before acting on the change it
+tells the parent (in its report, or by asking first when the change
+conflicts with its task).
+
+Superseded notes: `get` still follows `superseded_by`, and the stamp
+compared is the stamp of the note actually returned, at the end of the
+chain; `chain` (`(superseded: ...)` in the CLI) shows it was followed. A
+pin taken before the note was superseded therefore reports a change; a pin
+taken from a `get` of the old ID after the supersede is the live note's
+stamp and does not.
+
+A malformed pin or `expect`, an unknown scheme, or a `sha256` (exact
+bytes) stamp is an error, never a change: a note's stamp is always
+`sha256-c1`. Upper-case hex reads the same as lower case. `expect` applies
+to exactly one ID; giving `id@stamp` and a different `expect` is an error.
 
 ## 5. Protocol
 
@@ -227,7 +290,10 @@ than one child, it's worth making it a note.
 
 ### Child
 
-- Read every note named in **Read first** before starting.
+- Read every note named in **Read first** before starting. Read a pinned ID
+  (`id@stamp`) as written; if the reply says `changed_since_brief`, work
+  from the version you just read and tell your parent before acting on the
+  change (section 4).
 - You may list your own scope (and `_shared`) to find sibling findings and
   failed attempts. Don't browse other scopes unless the brief says to.
 - Write what you learn as `finding` notes and what failed as `attempt` notes
@@ -277,6 +343,8 @@ list is what v0.2 treats as a hard failure:
 - `tags` that are not an inline list of slugs
 - `updated` that is not a real `YYYY-MM-DD` date
 - empty `author` when the key is present
+- `source` that is not a `<tool>:<reference>` pointer, or `source_stamp`
+  that is not a Sigillum stamp (1.6.0)
 
 Warnings (printed, exit 0 when there are no errors):
 
@@ -310,11 +378,17 @@ reports left-out rows as `more` and adds `author`, `updated`, and
 `modified` per note. Its `include_bodies` adds `body` per note under the
 same caps, and `truncated: true` on a note whose body was cut or left out.
 `relatum get` prints the live note at the end of the chain and the path it
-followed. `relatum_get` returns the same note with `chain` (the ids it
-followed); with `include_superseded` each note also carries `superseded`,
+followed; with `--stamp`, or an expected stamp (`--expect STAMP` or
+`ID@STAMP`), one more line under the heading gives the stamp and whether it
+matched (section 4). `relatum_get` returns the same note with `chain`
+(the ids it followed) and `stamp` (section 3), plus `expected` and
+`changed_since_brief: true` when an expected stamp differs (section 4);
+with `include_superseded` each note also carries `superseded`,
 every note whose chain ends at it (`id`, `superseded_by`, `summary`,
 `body`), oldest first, so a handoff written as a delta keeps the earlier
-rounds in reach.
+rounds in reach. `relatum_ls` with `include_bodies` adds `stamp` per note
+(the whole file's, even when the body shown is cut); without it, no stamp
+is computed.
 
 ## 8. Versioning
 
@@ -325,6 +399,12 @@ npm packages are `@iron_adamant/relatum` and `@iron_adamant/relatum-<os>-<arch>`
 
 Tools: `relatum_init`, `relatum_ls`, `relatum_get`, `relatum_new`,
 `relatum_edit`, `relatum_supersede`, `relatum_check`, `relatum_append`.
+Since 1.6.0 every write reply (`relatum_new`, also with `supersedes` or
+`notes`; `relatum_edit`; `relatum_supersede`; `relatum_append`) carries
+`written`: one `{"ref": "relatum:<id>", "stamp": "sha256-c1:..."}` per
+note file the call wrote, in the order written (new notes, then the notes
+they marked superseded; `relatum_supersede` writes only the old note). The
+stamp is of the text written, the same a `get` right after returns.
 The first `relatum_new` with no store creates it where `relatum_init` would
 and returns `created_store`; the CLI's `relatum new` (also `--batch` and
 `--supersedes`) does the same and says so in one stderr line (1.5.1). Before each tool call the server compares the

@@ -41,6 +41,11 @@ pub enum Command {
         ids: Vec<String>,
         /// `--last N`: for a log, only its last N sections.
         last: Option<usize>,
+        /// `--expect STAMP`: the stamp the caller was briefed with (one id
+        /// only; checked here). An id may also be written `ID@STAMP`.
+        expect: Option<String>,
+        /// `--stamp`: print each note's stamp.
+        stamp: bool,
     },
     Supersede {
         old: String,
@@ -341,6 +346,11 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
             bodies: opt("--bodies").is_some(),
         },
         "get" => Command::Get {
+            expect: match opt("--expect") {
+                None => None,
+                Some(text) => Some(checked_expect(&text, &positionals)?),
+            },
+            stamp: opt("--stamp").is_some(),
             ids: positionals,
             last: match opt("--last") {
                 None => None,
@@ -451,11 +461,23 @@ fn flags_for(cmd: &str) -> Vec<Flag> {
                 required: false,
             },
         ],
-        "get" => vec![Flag {
-            name: "--last",
-            takes: true,
-            required: false,
-        }],
+        "get" => vec![
+            Flag {
+                name: "--last",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--expect",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--stamp",
+                takes: false,
+                required: false,
+            },
+        ],
         "check" => vec![
             Flag {
                 name: "--summary",
@@ -487,6 +509,29 @@ fn flags_for(cmd: &str) -> Vec<Flag> {
         }],
         _ => Vec::new(),
     }
+}
+
+/// `get --expect STAMP`: a `sha256-c1` stamp, for exactly one id, and the
+/// same stamp as that id's `@STAMP` if it has one. Returns the stamp in
+/// its written form (lower-case hex).
+fn checked_expect(text: &str, ids: &[String]) -> Result<String, ChildFail> {
+    let fail = |message: String| ChildFail::Message(format!("argument --expect: {message}"));
+    let stamp = crate::stamp::parse_expect(text).map_err(fail)?;
+    if ids.len() != 1 {
+        return Err(fail(format!(
+            "applies to one id, and {} were given; pin several as ID@STAMP",
+            ids.len()
+        )));
+    }
+    if let (_, Some(pinned)) = crate::stamp::split_pinned(&ids[0]) {
+        if crate::stamp::parse_expect(pinned).is_ok_and(|pinned| pinned != stamp) {
+            return Err(fail(format!(
+                "{} pins a different stamp; give the stamp once",
+                ids[0]
+            )));
+        }
+    }
+    Ok(stamp.to_string())
 }
 
 fn set_value(values: &mut Vec<(&str, String)>, name: &'static str, value: String) {

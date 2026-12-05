@@ -14,6 +14,7 @@ use crate::mcp_support::{
 use crate::ops::{self, TagsIn};
 use crate::prog;
 use crate::pystr::{py_list, py_repr};
+use crate::stamp;
 use crate::store::{self, canonical_dir};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -349,6 +350,9 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 if row.truncated {
                     pairs.push(("truncated", json::bool_val(true)));
                 }
+                if let Some(stamp) = row.stamp {
+                    pairs.push(("stamp", json::s(&stamp)));
+                }
                 json::obj(pairs)
             })
             .collect();
@@ -376,26 +380,59 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
             }
             other => other.map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
         };
+        check_optional_str(name, args, "expect")?;
+        let expect = optional_string(args, "expect")
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| stamp::parse_expect(&text))
+            .transpose()
+            .map_err(InvokeErr::Note)?;
+        if expect.is_some() && ids.len() != 1 {
+            return Err(InvokeErr::Note(format!(
+                "expect applies to one id, and {} were given; to pin several, write each id as \
+                 id@stamp",
+                ids.len()
+            )));
+        }
         let root = tool_root(surface)?;
         let mut found = Vec::new();
         let mut errors = Vec::new();
-        for id in ids {
-            match ops::resolve(&root, &id) {
-                Ok(resolved) => found.push((id, resolved)),
+        for requested in &ids {
+            let (id, pinned) = stamp::split_pinned(requested);
+            let pinned = match pinned.map(stamp::parse_expect).transpose() {
+                Ok(pinned) => pinned,
+                Err(err) => {
+                    errors.push(json::obj(vec![
+                        ("id", json::s(requested)),
+                        ("error", json::s(&format!("{id}@...: {err}"))),
+                    ]));
+                    continue;
+                }
+            };
+            let expected = match (pinned, expect) {
+                (Some(pinned), Some(given)) if pinned != given => {
+                    return Err(InvokeErr::Note(format!(
+                        "{requested} pins {pinned} but expect is {given}; give the stamp once \
+                         (id@stamp or expect)"
+                    )))
+                }
+                (pinned, given) => pinned.or(given),
+            };
+            match ops::resolve(&root, id) {
+                Ok(resolved) => found.push((id.to_string(), resolved, expected)),
                 Err(err) => errors.push(json::obj(vec![
-                    ("id", json::s(&id)),
+                    ("id", json::s(id)),
                     ("error", json::s(&agent_message(err, surface))),
                 ])),
             }
         }
         let mut notes: Vec<Value> = found
             .iter()
-            .map(|(id, resolved)| fetched(id, resolved, last))
+            .map(|(id, resolved, expected)| fetched(id, resolved, last, expected.as_ref()))
             .collect();
         if history && !found.is_empty() {
             let live: Vec<&str> = found
                 .iter()
-                .map(|(_, resolved)| resolved.final_id.as_str())
+                .map(|(_, resolved, _)| resolved.final_id.as_str())
                 .collect();
             let replaced = ops::replaced_notes(&root, &live).map_err(|err| note(err, surface))?;
             for (fetched, replaced) in notes.iter_mut().zip(replaced) {
@@ -433,12 +470,17 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 tags: tags.map(TagsIn::List),
                 supersedes: Some(old.clone()),
             };
-            ops::add_notes(&root, vec![item], false).map_err(|err| note(err, surface))?;
-            let mut pairs = vec![("id", json::s(&id)), ("superseded", json::s(&old))];
+            let added =
+                ops::add_notes(&root, vec![item], false).map_err(|err| note(err, surface))?;
+            let mut pairs = vec![
+                ("id", json::s(&id)),
+                ("superseded", json::s(&old)),
+                ("written", written_of(&added)),
+            ];
             push_created(&mut pairs, created);
             return Ok(json::obj(pairs));
         }
-        ops::add_note(
+        let (_, stamp) = ops::add_note_stamped(
             &root,
             &id,
             &kind,
@@ -448,7 +490,7 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
             tags.map(TagsIn::List),
         )
         .map_err(|err| note(err, surface))?;
-        let mut pairs = vec![("id", json::s(&id))];
+        let mut pairs = vec![("id", json::s(&id)), ("written", written(&[(&id, &stamp)]))];
         push_created(&mut pairs, created);
         return Ok(json::obj(pairs));
     }
@@ -456,7 +498,7 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         let old = require_present_str(name, args, "old")?;
         let new = require_present_str(name, args, "new")?;
         let root = tool_root(surface)?;
-        let (old, new) = ops::supersede_note(&root, &old, &new).map_err(|err| {
+        let (old, new, stamp) = ops::supersede_note_stamped(&root, &old, &new).map_err(|err| {
             // Usually the relatum_new for the replacement failed first.
             if err.message == format!("no such note: {new}") {
                 return InvokeErr::Note(format!(
@@ -472,6 +514,7 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         return Ok(json::obj(vec![
             ("old", json::s(&old)),
             ("new", json::s(&new)),
+            ("written", written(&[(&old, &stamp)])),
         ]));
     }
     if name == prog::tool("edit") {
@@ -485,11 +528,12 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
             tags: optional_tags(name, args)?,
         };
         let root = tool_root(surface)?;
-        let updated =
+        let (updated, stamp) =
             ops::edit_note(&root, &id, &author, change).map_err(|err| note(err, surface))?;
         return Ok(json::obj(vec![
             ("id", json::s(&id)),
             ("updated", json::s(&updated)),
+            ("written", written(&[(&id, &stamp)])),
         ]));
     }
     if name == prog::tool("check") {
@@ -537,6 +581,7 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
             ("heading", json::s(&done.heading)),
             ("sections", Value::Number(done.sections.to_string())),
             ("updated", json::s(&done.updated)),
+            ("written", written(&[(&id, &done.stamp)])),
         ]));
     }
     Err(InvokeErr::Note(format!("Unknown tool: {name}")))
@@ -600,11 +645,52 @@ fn new_batch(
     if !superseded.is_empty() {
         result.push(("superseded", json::arr(superseded)));
     }
+    result.push(("written", written_of(&added)));
     push_created(&mut result, created);
     Ok(json::obj(result))
 }
 
-fn fetched(requested: &str, resolved: &ops::Resolved, last: Option<usize>) -> Value {
+/// `written` on a write reply: `{ref, stamp}` for each note file the call
+/// wrote, in the order written. The stamp is of the text written.
+fn written(notes: &[(&str, &str)]) -> Value {
+    json::arr(
+        notes
+            .iter()
+            .map(|(id, stamp)| {
+                json::obj(vec![
+                    ("ref", json::s(&stamp::note_ref(id))),
+                    ("stamp", json::s(stamp)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// `written` for `add_notes`: the new notes, then the notes they marked
+/// superseded.
+fn written_of(added: &[ops::Added]) -> Value {
+    let mut notes: Vec<(&str, &str)> = added
+        .iter()
+        .map(|item| (item.id.as_str(), item.stamp.as_str()))
+        .collect();
+    for item in added {
+        if let (Some(old), Some(stamp)) = (&item.superseded, &item.superseded_stamp) {
+            notes.push((old, stamp));
+        }
+    }
+    written(&notes)
+}
+
+/// One note of a `get` reply. `stamp` is the stamp of the note returned
+/// (the end of the chain). With `expected` (from `expect` or `id@stamp`)
+/// and a different stamp, the note also carries `expected` and
+/// `changed_since_brief: true`.
+fn fetched(
+    requested: &str,
+    resolved: &ops::Resolved,
+    last: Option<usize>,
+    expected: Option<&crate::sigillum_core::Stamp>,
+) -> Value {
     let note = &resolved.note;
     let is_log = note.get_str("kind") == Some(grammar::LOG_KIND);
     let (body, sections) = if is_log {
@@ -648,6 +734,15 @@ fn fetched(requested: &str, resolved: &ops::Resolved, last: Option<usize>) -> Va
             ));
         }
     }
+    let stamp = resolved.stamp();
+    if let Some(expected) = expected {
+        let expected = expected.to_string();
+        if expected != stamp {
+            pairs.push(("expected", json::s(&expected)));
+            pairs.push(("changed_since_brief", json::bool_val(true)));
+        }
+    }
+    pairs.insert(2, ("stamp", json::s(&stamp)));
     json::obj(pairs)
 }
 /// `superseded` on a fetched note: the notes it replaced, oldest first.

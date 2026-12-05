@@ -108,6 +108,51 @@ fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// The value without its `written` and `stamp` keys (at any depth), for
+/// comparing replies whose stamps change with the date.
+fn unstamped(value: &Value) -> Value {
+    match value {
+        Value::Object(pairs) => Value::Object(
+            pairs
+                .iter()
+                .filter(|(key, _)| key != "written" && key != "stamp")
+                .map(|(key, item)| (key.clone(), unstamped(item)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(unstamped).collect()),
+        other => other.clone(),
+    }
+}
+
+/// The `sha256-c1` stamp of a note file's bytes on disk.
+fn disk_stamp(dir: &Path, id: &str) -> String {
+    let bytes = fs::read(dir.join(".swarmnotes").join(format!("{id}.md"))).unwrap();
+    relatum::sigillum_core::hash(&bytes, relatum::sigillum_core::Scheme::C1)
+        .unwrap()
+        .to_string()
+}
+
+/// The refs in a write reply's `written`, after checking each stamp is the
+/// stamp of that note's file on disk.
+fn written(dir: &Path, reply: &Value) -> Vec<String> {
+    reply
+        .get("written")
+        .and_then(Value::as_array)
+        .expect("written")
+        .iter()
+        .map(|item| {
+            let reference = item.get("ref").and_then(Value::as_str).unwrap();
+            let id = reference.strip_prefix("relatum:").expect("relatum: ref");
+            assert_eq!(
+                item.get("stamp").and_then(Value::as_str),
+                Some(disk_stamp(dir, id).as_str()),
+                "{reference}"
+            );
+            reference.to_string()
+        })
+        .collect()
+}
+
 fn new_args(id: &str, summary: &str, extra: &str) -> String {
     format!(
         r#"{{"id":"{id}","kind":"context","summary":"{summary}","body":"body of {id}","author":"a"{extra}}}"#
@@ -138,8 +183,12 @@ fn new_with_supersedes_writes_and_marks_in_one_call() {
         &new_args("m/api-v2", "v2", r#","supersedes":"m/api""#),
     ));
     assert_eq!(
-        json::write_compact(&result),
+        json::write_compact(&unstamped(&result)),
         r#"{"id":"m/api-v2","superseded":"m/api"}"#
+    );
+    assert_eq!(
+        written(&dir, &result),
+        ["relatum:m/api-v2", "relatum:m/api"]
     );
     assert_eq!(status_of(&dir, "m/api"), "superseded -> m/api-v2");
     assert_eq!(status_of(&dir, "m/api-v2"), "active");
@@ -184,7 +233,8 @@ fn new_with_supersedes_writes_and_marks_in_one_call() {
         "relatum_new",
         &new_args("m/y", "y", r#","supersedes":"""#),
     ));
-    assert_eq!(json::write_compact(&plain), r#"{"id":"m/y"}"#);
+    assert_eq!(json::write_compact(&unstamped(&plain)), r#"{"id":"m/y"}"#);
+    assert_eq!(written(&dir, &plain), ["relatum:m/y"]);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -211,7 +261,19 @@ fn batch_writes_four_notes_and_supersedes_three() {
         &format!(r#"{{"notes":{notes}}}"#),
     ));
     assert_eq!(
-        json::write_compact(&result),
+        written(&dir, &result),
+        [
+            "relatum:m/auth-api-v2",
+            "relatum:m/store-api-v2",
+            "relatum:m/net-api-v2",
+            "relatum:m/handoff",
+            "relatum:m/auth-api",
+            "relatum:m/store-api",
+            "relatum:m/net-api",
+        ]
+    );
+    assert_eq!(
+        json::write_compact(&unstamped(&result)),
         r#"{"ids":["m/auth-api-v2","m/store-api-v2","m/net-api-v2","m/handoff"],"superseded":[{"old":"m/auth-api","new":"m/auth-api-v2"},{"old":"m/store-api","new":"m/store-api-v2"},{"old":"m/net-api","new":"m/net-api-v2"}]}"#
     );
     for (old, new) in [
@@ -411,8 +473,15 @@ fn ls_include_bodies_respects_filters_and_caps() {
         "relatum_ls",
         r#"{"scope":"m","include_bodies":true}"#,
     ));
+    for note in listed.get("notes").and_then(Value::as_array).unwrap() {
+        let id = note.get("id").and_then(Value::as_str).unwrap();
+        assert_eq!(
+            note.get("stamp").and_then(Value::as_str),
+            Some(disk_stamp(&dir, id).as_str())
+        );
+    }
     assert_eq!(
-        json::write_compact(&listed),
+        json::write_compact(&unstamped(&listed)),
         r#"{"notes":[{"id":"m/finding","kind":"finding","summary":"f","status":"active","body":"line one\nline two"},{"id":"m/new","kind":"context","summary":"new","status":"active","body":"body of m/new"}]}"#
     );
     let superseded = ok(call(
@@ -421,7 +490,7 @@ fn ls_include_bodies_respects_filters_and_caps() {
         r#"{"scope":"m","include_bodies":true,"include_superseded":true,"kind":"context"}"#,
     ));
     assert_eq!(
-        json::write_compact(&superseded),
+        json::write_compact(&unstamped(&superseded)),
         r#"{"notes":[{"id":"m/new","kind":"context","summary":"new","status":"active","body":"body of m/new"},{"id":"m/old","kind":"context","summary":"old","status":"superseded","superseded_by":"m/new","body":"body of m/old"}]}"#
     );
     let tagged = ok(call(
