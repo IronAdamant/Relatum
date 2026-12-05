@@ -493,7 +493,10 @@ fn rewrites_keep_source_and_source_stamp() {
         "relatum_supersede",
         r#"{"old":"p/promoted","new":"p/next"}"#,
     ));
-    let file = fs::read_to_string(store(&dir).join("p/promoted.md")).unwrap();
+    // Relatum writes CRLF on Windows (meta.rs); compare as LF.
+    let file = fs::read_to_string(store(&dir).join("p/promoted.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
     assert!(file.contains("\nsource: libellus:main/retry-q\n"), "{file}");
     assert!(
         file.contains("\nsource_stamp: sha256-c1:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\n"),
