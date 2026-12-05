@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.7.1 - 2026-12-06
+
+- **Windows: a read no longer fails while another writer replaces the
+  note.** Opening a note at the moment an atomic rename replaces it (or
+  while a scanner holds it) can return os error 5 or 32 on Windows for a
+  few milliseconds; reads now retry for up to two seconds, as log appends
+  already did. Seen as a flaky `supersede_never_shows_readers_a_torn_note`.
+- **Release: a rejected `NPM_TOKEN` falls back to trusted publishing.** A
+  stale token secret made the 1.7.0 npm job fail with E401, so 1.7.0 was
+  not published to npm; 1.7.1 is the first 1.7 release there and the first
+  listed in the MCP Registry.
+
 ## 1.7.0 - 2026-12-06
 
 Compatibility with the other tools that write note files, and the MCP

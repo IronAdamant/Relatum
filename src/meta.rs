@@ -73,9 +73,24 @@ pub fn read_note_text(path: &Path) -> NoteResult<String> {
     // Notes are small. Reading into spare capacity skips the metadata call
     // fs::read makes to size its buffer: one open, usually two reads.
     let mut data = Vec::with_capacity(8192);
-    fs::File::open(path)
-        .and_then(|mut file| file.read_to_end(&mut data))
-        .map_err(|err| NoteError::new(err.to_string()))?;
+    // On Windows a note being replaced (atomic rename by another writer, or a
+    // scanner holding it) can refuse an open with os error 5 or 32 for a few
+    // milliseconds. Retry for up to two seconds, as log appends do.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        data.clear();
+        match fs::File::open(path).and_then(|mut file| file.read_to_end(&mut data)) {
+            Ok(_) => break,
+            Err(err)
+                if cfg!(windows)
+                    && matches!(err.raw_os_error(), Some(5) | Some(32))
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+            }
+            Err(err) => return Err(NoteError::new(err.to_string())),
+        }
+    }
     let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data);
     let text = std::str::from_utf8(data).map_err(|_| NoteError::new("not valid utf-8"))?;
     Ok(text.replace("\r\n", "\n").replace('\r', "\n"))
