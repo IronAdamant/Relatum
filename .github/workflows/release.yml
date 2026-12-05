@@ -165,11 +165,16 @@ jobs:
         run: |
           set -euo pipefail
           # setup-node writes an npmrc entry that reads NODE_AUTH_TOKEN.
+          use_oidc=1
           if [ -n "${NPM_TOKEN:-}" ]; then
-            echo "npm auth: NPM_TOKEN secret"
             export NODE_AUTH_TOKEN="${NPM_TOKEN}"
-            npm whoami
-          else
+            if npm whoami >/dev/null 2>&1; then
+              echo "npm auth: NPM_TOKEN secret"; use_oidc=0
+            else
+              echo "::warning::NPM_TOKEN is set but npm rejects it (expired or revoked); using trusted publishing (OIDC). Delete the stale secret."
+            fi
+          fi
+          if [ "$use_oidc" = 1 ]; then
             # No token: use trusted publishing. Remove the token entry, since
             # an empty or stale token overrides OIDC and npm returns E404.
             echo "npm auth: trusted publishing (OIDC)"
