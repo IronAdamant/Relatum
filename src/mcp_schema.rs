@@ -119,13 +119,16 @@ include_superseded.\n"
 Read notes by id: the ones a brief lists under Read first, your handoff after\n\
 a context refresh, another agent's api note. Follows superseded_by to the live\n\
 note. For a log, last: 2 returns only its last two sections (sections is the\n\
-count). Returns notes, and errors for ids that failed.\n";
+count). Returns notes, and errors for ids that failed. Each note has its stamp.\n\
+A brief may pin a note as id@stamp (or pass expect): if the note changed since,\n\
+it comes back with changed_since_brief: true; re-read it before acting on it.\n";
     let ls = format!(
         "\
 What notes exist: id, kind, summary and status, for one scope (a folder such\n\
 as m5/editor) or the whole store. Use it before grep or asking: after a context\n\
 refresh, list your scope to find your handoff; before using another agent's\n\
-code, list its scope for an api note. include_bodies saves a {get_tool} per note.\n\
+code, list its scope for an api note. include_bodies saves a {get_tool} per note\n\
+and adds each note's stamp.\n\
 kind and tag filter; superseded notes are left out unless include_superseded.\n\
 A log also shows last_section.\n"
     );
@@ -343,6 +346,15 @@ fn get_schema() -> Value {
                 described(
                     optional_typed("Last", "integer"),
                     "For a log: return only its last N sections. Other notes come back whole.",
+                ),
+            ),
+            (
+                "expect",
+                described(
+                    optional_str("Expect"),
+                    "With one id: the stamp your brief gave for it (sha256-c1:...). If the note \
+                     returned (after following superseded_by) has another stamp, it carries \
+                     changed_since_brief: true and expected. Same as writing the id as id@stamp.",
                 ),
             ),
         ]),

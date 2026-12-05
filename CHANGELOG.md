@@ -1,5 +1,65 @@
 # Changelog
 
+## 1.6.0 - 2026-12-06
+
+Stamps: an agent can tell from a tool, not from memory, whether a note
+changed since it was briefed. Step 4 of the Sigillum wiring
+(Sigillum docs/WIRING.md). Relatum still works alone; nothing here needs
+Sigillum, Libellus or Mem-Harness to be installed.
+
+- **Embedded Sigillum core.** `src/sigillum_core.rs` is Sigillum 0.2.0's
+  core, copied unchanged (SHA-256, the `sha256-c1` canonical form, stamps;
+  std only). `tests/sigillum_copy.rs` fails if the copy is not a released
+  one (its stamp is checked against `tests/sigillum/core-stamps.txt`) and
+  runs every case of Sigillum's `conformance/vectors.json` through this
+  repository's JSON reader. No Cargo dependency was added.
+- **A note's stamp** is the `sha256-c1` stamp of its whole file, computed
+  where the file is already read or written and never stored (SPEC.md
+  section 3). `relatum_get` returns `stamp` per note (of the note returned,
+  at the end of a supersede chain). `relatum_ls` returns `stamp` per note
+  with `include_bodies` only; a plain listing computes none. CLI:
+  `relatum get ID --stamp` prints `(stamp: ...)` under the heading; plain
+  `get` output is unchanged.
+- **`expect` and pinned ids.** `relatum_get` takes `expect` (a stamp, one
+  id) and accepts `id@stamp` in `ids` (split on the last `@`; ids never
+  contain one). When the note's current stamp differs, the note gains
+  `"expected"` and `"changed_since_brief": true`; when it matches, nothing
+  is added. A malformed stamp, an unknown scheme or a `sha256` (exact
+  bytes) stamp is an error, never a change: for `expect`, a tool error; for
+  a pin, an entry in `errors` for that id while the others are read.
+  `expect` with several ids, or a pin and an `expect` that differ, is an
+  error. CLI: `relatum get ID --expect STAMP` and `relatum get ID@STAMP`
+  print `(stamp: ..., unchanged since brief)` or `(changed since brief:
+  stamp ..., expected ...)` under the heading (exit 0 either way); a bad
+  `--expect` is a usage error (exit 2), a bad pin fails that id (exit 1).
+- **Write replies carry refs and stamps.** `relatum_new` (one note, with
+  `supersedes`, or `notes`), `relatum_edit`, `relatum_supersede` and
+  `relatum_append` replies add `written`: `[{"ref": "relatum:<id>",
+  "stamp": "sha256-c1:..."}]`, one per note file written, new notes first,
+  then the notes they marked superseded. The other reply fields are
+  unchanged. The CLI's write output is unchanged.
+- **Briefs may pin notes.** SPEC.md section 4: `Read first:
+  net/retry-decision@sha256-c1:...`, and the child protocol (read the pin
+  as written; on `changed_since_brief`, work from the version read and tell
+  the parent before acting on it). The skill, AGENTS.snippet.md, the brief
+  template and the `relatum_get` description say the same.
+- **`source` and `source_stamp` are known keys** (written by Libellus's
+  promote: `source: libellus:<agent>/<id>`, `source_stamp:` the Libellus
+  note's stamp). Lint errors, new classes `bad source` and
+  `bad source_stamp`: a `source` that is not `<tool>:<reference>` (tool a
+  slug, reference 1 to 200 characters without whitespace), a
+  `source_stamp` that is not a Sigillum stamp, or either as a list. The
+  note still loads. Edit, supersede and append keep both keys.
+- **Recorded outputs.** `tests/fixtures/mcp/tools_list_1.5.0.json` is now
+  `tools_list_1.6.0.json` (the `relatum_get` description and its `expect`
+  argument; one line in the `relatum_ls` description).
+  `tests/fixtures/help/relatum_get_options.txt` adds `--expect` and
+  `--stamp`. Initialize instructions and every other help text are
+  unchanged. `bench/recorded.txt` is unchanged.
+- Tests: `tests/stamps.rs`, `tests/sigillum_copy.rs`; replies compared
+  byte for byte in `tests/turn_reduction.rs` now check `written` against
+  the files on disk.
+
 ## 1.5.1 - 2026-11-29
 
 Relatum no longer uses the old Python implementation (Examen 0.3.0) for

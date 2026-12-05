@@ -138,12 +138,12 @@ const ALL: [&str; 8] = [
 const ALL_ON: &str = "Tool groups on: core, revise, lint, setup, log. Off: none. To change them, add a line such as \"relatum: disable lint\" to an agent-tools block in AGENTS.md";
 
 #[test]
-fn default_surface_matches_the_1_5_0_fixture() {
+fn default_surface_matches_the_1_6_0_fixture() {
     let run = serve(&[], &[]);
     assert_eq!(run.code, 0, "{}", run.stderr);
     assert_eq!(
         list_result(&run),
-        include_str!("fixtures/mcp/tools_list_1.5.0.json")
+        include_str!("fixtures/mcp/tools_list_1.6.0.json")
     );
     assert_eq!(
         instructions(&run),

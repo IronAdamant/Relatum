@@ -166,15 +166,31 @@ fn dispatch(
             out.push_str(&ops::format_more(listing.more));
             Ok(0)
         }
-        Command::Get { ids, last } => {
+        Command::Get {
+            ids,
+            last,
+            expect,
+            stamp,
+        } => {
             let root = store::find_root()?;
             let mut failed = false;
-            for (index, id) in ids.iter().enumerate() {
+            for (index, requested) in ids.iter().enumerate() {
+                let (id, pinned) = crate::stamp::split_pinned(requested);
+                let pinned = match pinned.map(crate::stamp::parse_expect).transpose() {
+                    Ok(pinned) => pinned.map(|pinned| pinned.to_string()),
+                    Err(error) => {
+                        err.push_str(&format!("{prog_name}: {id}@...: {error}\n"));
+                        failed = true;
+                        continue;
+                    }
+                };
+                let expected = pinned.or_else(|| expect.clone());
                 match ops::resolve(&root, id) {
                     Ok(mut resolved) => {
                         if index > 0 {
                             out.push('\n');
                         }
+                        let line = stamp_line(&resolved.stamp(), expected.as_deref(), stamp);
                         let is_log =
                             resolved.note.get_str("kind") == Some(crate::grammar::LOG_KIND);
                         if let (Some(n), true) = (last, is_log) {
@@ -182,7 +198,7 @@ fn dispatch(
                             resolved.note.body =
                                 format!("(last {} of {total} sections)\n{tail}\n", n.min(total));
                         }
-                        out.push_str(&ops::format_get(&resolved));
+                        out.push_str(&ops::format_get(&resolved, line.as_deref()));
                     }
                     Err(error) => {
                         err.push_str(&format!("{prog_name}: {error}\n"));
@@ -260,6 +276,19 @@ fn dispatch(
             Ok(0)
         }
         Command::Mcp => Ok(crate::mcp::serve()),
+    }
+}
+
+/// The stamp line `get` prints under the heading: with an expected stamp,
+/// whether the note changed since; with `--stamp`, the stamp; else none.
+fn stamp_line(current: &str, expected: Option<&str>, show: bool) -> Option<String> {
+    match expected {
+        Some(expected) if expected != current => Some(format!(
+            "(changed since brief: stamp {current}, expected {expected})"
+        )),
+        Some(_) => Some(format!("(stamp: {current}, unchanged since brief)")),
+        None if show => Some(format!("(stamp: {current})")),
+        None => None,
     }
 }
 
