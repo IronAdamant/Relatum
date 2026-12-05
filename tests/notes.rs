@@ -788,6 +788,7 @@ fn supersede_hop_limit() {
             &relatum::meta::Note {
                 fields,
                 body: "body".into(),
+                header: None,
             },
         )
         .unwrap();

@@ -126,8 +126,9 @@ inline as `[a, b]`. A `#` comment line is allowed. Fields:
 | `source`        | no       | where the note came from: a `<tool>:<reference>` pointer (1.6.0) |
 | `source_stamp`  | no       | the Sigillum stamp of the source when it was copied (1.6.0)      |
 
-Unknown keys, duplicate keys, and a `superseded_by` on a note that is not
-`superseded` are lint errors. Tag slugs match `[a-z0-9][a-z0-9-]*`.
+Duplicate keys and a `superseded_by` on a note that is not `superseded`
+are lint errors. Unknown keys are lint warnings (1.7.0; errors before):
+see the compatibility rule below. Tag slugs match `[a-z0-9][a-z0-9-]*`.
 
 `source` and `source_stamp` are written by another tool that copies a note
 into the store, such as Libellus's promote (`source: libellus:main/retry-q`,
@@ -159,9 +160,21 @@ still loads, while lint still reports it:
 - `title` stands in for `summary` when `summary` is missing, blank, or a
   list and `title` is a non-empty value. Lint warns ("title read as
   summary"). When `summary` is usable, `title` is an unknown key.
-- Unknown keys are ignored when reading, kept when Relatum rewrites the
-  note (edit, supersede, append), and reported by lint as errors. They never
-  stop a note from loading.
+- Unknown keys are ignored when reading and never stop a note from
+  loading. See the compatibility rule below.
+
+**Compatibility rule (1.7.0).** Several tools write the same note files
+(Sigillum docs/WIRING.md), so every tool keeps the frontmatter fields it
+does not recognise. When Relatum rewrites a note (edit, supersede, append,
+`new` with `supersedes`), each header line whose key it does not know is
+written back byte for byte, in its place, and so are `#` comment lines and
+blank lines; a repeated unknown key keeps every line. Known keys are
+written as `key: value` with their current values where each first stood;
+a field the header did not have (`status` and `superseded_by` on a
+supersede, `tags` on an edit) follows the existing lines. Lint reports an
+unknown key as a warning, never an error. An invalid value of a known key
+stays an error, and still stops the note from loading where the rules
+below say so.
 
 A note file **does not load** (the brief calls it damaged) when it is not
 UTF-8, has no `---` header or an unclosed one, has a header line without
@@ -331,7 +344,7 @@ list is what v0.2 treats as a hard failure:
 
 - id segments that do not match the id grammar, or a file that is not UTF-8
 - missing or unclosed frontmatter; a frontmatter line that is not `key: value`
-- duplicate or unknown frontmatter keys
+- duplicate frontmatter keys
 - `kind` missing or not one of the kinds above
 - `summary` missing or longer than 200 characters (100 before Relatum 1.4.0)
 - empty body (allowed for a `log`)
@@ -352,6 +365,7 @@ Warnings (printed, exit 0 when there are no errors):
 - missing `author`
 - missing `updated`
 - `title` read as the summary
+- an unknown frontmatter key (an error before 1.7.0)
 - a `.relatumignore` line that is not a pattern
 
 `relatum ls` hides `superseded` notes unless `--all`. With `--all`, a

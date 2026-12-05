@@ -209,6 +209,7 @@ fn prepare_note(
     Ok(Note {
         fields,
         body: body.to_string(),
+        header: None,
     })
 }
 

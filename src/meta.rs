@@ -23,6 +23,11 @@ impl MetaVal {
 pub struct Note {
     pub fields: Vec<(String, MetaVal)>,
     pub body: String,
+    /// The frontmatter block as read (between the `---` lines), `None` for
+    /// a note built in memory. `render` writes its lines back in order:
+    /// unknown keys, `#` comments and blank lines verbatim, known keys with
+    /// their current values. Every tool keeps keys it does not recognise.
+    pub header: Option<String>,
 }
 
 impl Note {
@@ -136,17 +141,14 @@ pub fn parse(text: &str) -> Note {
         return Note {
             fields: Vec::new(),
             body: text.to_string(),
+            header: None,
         };
     };
     let mut fields = Vec::new();
     for line in block.lines() {
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let Some((key, raw_value)) = line.split_once(':') else {
+        let Some((key, raw_value)) = header_field(line) else {
             continue;
         };
-        let key = key.trim();
         let value = raw_value.trim();
         let meta_val = if value.starts_with('[') && value.ends_with(']') {
             let inner = &value[1..value.len() - 1];
@@ -168,7 +170,21 @@ pub fn parse(text: &str) -> Note {
     }
     let end = text.find("\n---\n").unwrap_or(0);
     let body = text[end + 5..].trim_start_matches('\n').to_string();
-    Note { fields, body }
+    Note {
+        fields,
+        body,
+        header: Some(block),
+    }
+}
+
+/// The trimmed key and the raw value of a `key: value` header line; `None`
+/// for a blank line, a `#` comment, or a line without `:`.
+fn header_field(line: &str) -> Option<(&str, &str)> {
+    if line.trim().is_empty() || line.trim_start().starts_with('#') {
+        return None;
+    }
+    let (key, value) = line.split_once(':')?;
+    Some((key.trim(), value))
 }
 
 /// Why a note file does not load, or `None` when it does. These are the
@@ -278,14 +294,45 @@ pub fn frontmatter_issues(text: &str) -> Vec<String> {
     issues
 }
 
+fn field_line(key: &str, value: &MetaVal) -> String {
+    match value {
+        MetaVal::List(items) => format!("{key}: [{}]", items.join(", ")),
+        MetaVal::Str(text) => format!("{key}: {text}"),
+    }
+}
+
+/// The note file text. A note read from a file keeps its header's lines in
+/// their order: a line with a key Relatum does not know (and a comment or a
+/// blank line) is written back byte for byte; a known key is written with
+/// its current value, once, where it first stood, or dropped when the field
+/// was removed. Fields the header did not have follow, in the order set.
 pub fn render(note: &Note) -> String {
     let mut lines = vec!["---".to_string()];
+    let mut seen: Vec<&str> = Vec::new();
+    if let Some(header) = &note.header {
+        for line in header.lines() {
+            match header_field(line) {
+                Some((key, _)) if crate::grammar::KNOWN_KEYS.contains(&key) => {
+                    if seen.contains(&key) {
+                        continue;
+                    }
+                    seen.push(key);
+                    if let Some(value) = note.get(key) {
+                        lines.push(field_line(key, value));
+                    }
+                }
+                Some((key, _)) => {
+                    seen.push(key);
+                    lines.push(line.to_string());
+                }
+                None => lines.push(line.to_string()),
+            }
+        }
+    }
     for (key, value) in &note.fields {
-        let rendered = match value {
-            MetaVal::List(items) => format!("[{}]", items.join(", ")),
-            MetaVal::Str(text) => text.clone(),
-        };
-        lines.push(format!("{key}: {rendered}"));
+        if !seen.contains(&key.as_str()) {
+            lines.push(field_line(key, value));
+        }
     }
     lines.push("---".to_string());
     let body = note.body.trim_end_matches('\n');

@@ -157,7 +157,8 @@ pub fn note_issues(
             if key == "title" && from_title {
                 continue;
             }
-            push(Error, &format!("unknown key {key}"), issue.clone());
+            // Another tool may use the key: kept on every rewrite, a warning.
+            push(Warning, &format!("unknown key {key}"), issue.clone());
         } else if issue.starts_with("duplicate") {
             push(Error, "duplicate key", issue);
         } else {
@@ -285,7 +286,7 @@ pub fn fix_for(class: &str, count: usize, tool: &dyn Fn(&str) -> Option<String>)
         "if they are not notes, add their folders to .relatumignore (or put an empty .not-notes in each folder)"
     };
     if let Some(key) = class.strip_prefix("unknown key ") {
-        return format!("{n} {has} the key `{key}`, which Relatum does not use; they still load. Remove it or move it into the body; {not_notes}");
+        return format!("{n} {has} the key `{key}`, which Relatum does not use; they still load and Relatum keeps it when it rewrites them. If no other tool writes it, remove it or move it into the body; {not_notes}");
     }
     match class {
         "no header" => format!("{n} {has} no header: {not_notes}; if notes, start each with a --- header holding kind and summary"),

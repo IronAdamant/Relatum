@@ -291,6 +291,7 @@ pub fn ensure_store(root: &Path) -> NoteResult<PathBuf> {
             ("updated".into(), MetaVal::Str(crate::clock::today())),
         ],
         body: DEFAULT_REPORT_FORMAT.to_string(),
+        header: None,
     };
     match create(root, "_shared/report-format", &note) {
         Ok(_) => Ok(root.to_path_buf()),
