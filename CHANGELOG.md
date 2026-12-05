@@ -1,5 +1,41 @@
 # Changelog
 
+## 1.7.0 - 2026-12-06
+
+Compatibility with the other tools that write note files, and the MCP
+Registry listing.
+
+- **Keys Relatum does not know are kept, verbatim and in place.** The
+  cross-tool rule (Sigillum docs/WIRING.md): every tool keeps frontmatter
+  fields it does not recognise. Before, a rewrite (edit, supersede, append,
+  `new` with `supersedes`) kept the key and its value but re-printed the
+  line (`x:   y` became `x: y`, `[a,b]` became `[a, b]`), kept only the last
+  of a repeated key, and dropped `#` comment and blank lines in the header.
+  Now each header line whose key Relatum does not know, and each comment or
+  blank line, is written back byte for byte where it stood. Known keys are
+  written with their current values where each first stood, as before;
+  fields the header did not have (`status` and `superseded_by` on a
+  supersede, `tags` on an edit) follow the existing lines, as before.
+  Notes Relatum creates are written exactly as before.
+- **An unknown key is a lint warning, not an error.** `relatum check` exits
+  0 for a store whose only problems are unknown keys, `relatum_check`
+  answers `ok: true`, and the change notice no longer names a note for an
+  unknown key (it names notes that do not load or have lint errors). The
+  fix text says the key is kept. Invalid values of known keys (`updated`,
+  `tags`, `status`, `source`, ...) are still errors, and the rules for a
+  note that does not load are unchanged.
+- **MCP Registry.** The release workflow gains the `mcp-registry` job from
+  Sigillum: after npm, it waits until npm serves the new version, then
+  publishes `server.json` as `io.github.IronAdamant/relatum` with GitHub
+  OIDC and a pinned, signature-checked `mcp-publisher`. The npm job
+  publishes with the `NPM_TOKEN` secret when it is set, else with trusted
+  publishing (OIDC), always with `--provenance`. Release actions use
+  `actions/checkout@v5`. `docs/NPM-FIRST-PUBLISH.md` records the one-time
+  steps for a package that does not exist on npm yet.
+- README: npm install and an `npx` MCP config under Install.
+- Tests: `tests/unknown_keys.rs` (load, each rewrite path, lint severity,
+  known-key errors), compared as LF.
+
 ## 1.6.0 - 2026-12-06
 
 Stamps: an agent can tell from a tool, not from memory, whether a note

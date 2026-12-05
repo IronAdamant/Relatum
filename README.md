@@ -67,9 +67,11 @@ CLI and a stdio MCP server over the same files. No service, no account.
   problem and by folder, two examples of each, what to do, and
   `.relatumignore` lines for folders where nothing looks like a note.
 - A hand-written header with `title` instead of `summary` still loads (the
-  title is the summary, and lint warns); unknown keys are kept and reported
-  by lint but never stop a note from loading. Over MCP, the next call after
-  a note file changed names it if it no longer loads.
+  title is the summary, and lint warns). A key Relatum does not know
+  (another tool's, such as a harness field) is kept verbatim and in place
+  whenever Relatum rewrites the note, is a lint warning, and never stops a
+  note from loading. Over MCP, the next call after a note file changed names
+  it if it no longer loads or has a lint error.
 - Every note has a **stamp**, the Sigillum `sha256-c1` stamp of its file,
   computed when it is read or written and never stored. `relatum_get`
   returns it (`relatum get ID --stamp` prints it), and every write reply
@@ -93,8 +95,30 @@ protocol, and the lint rules are in **[SPEC.md](SPEC.md)**.
 ## Install
 
 ```sh
-npx -y @iron_adamant/relatum --help       # npm: prebuilt binary for this OS
+npm install -g @iron_adamant/relatum      # relatum, relatum-mcp, swarmnotes on PATH
+npx -y @iron_adamant/relatum --help       # or run it without installing
 ```
+
+The npm package is a small launcher with no dependencies; npm installs the
+one prebuilt binary for this OS and CPU (`@iron_adamant/relatum-<os>-<arch>`:
+Linux and macOS on x64 or arm64, Windows on x64), published with
+provenance from this repository's release workflow. From 1.7.0 the server
+is also listed in the MCP Registry as `io.github.IronAdamant/relatum`. As
+an MCP server through npm, with nothing installed first:
+
+```json
+{
+  "mcpServers": {
+    "relatum": {
+      "command": "npx",
+      "args": ["-y", "@iron_adamant/relatum", "mcp"]
+    }
+  }
+}
+```
+
+After `npm install -g`, `"command": "relatum-mcp"` works as in
+[MCP setup](#mcp-setup).
 
 Or download an archive for Linux or macOS (x64, arm64) or Windows (x64) from
 [Releases](https://github.com/IronAdamant/Relatum/releases) and check it

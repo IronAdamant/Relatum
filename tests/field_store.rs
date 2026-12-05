@@ -407,7 +407,8 @@ fn a_note_that_stops_loading_is_named_on_the_next_call() {
     );
 
     // A lead writes decisions by hand with title and paths: the note loads
-    // (title is the summary) and the next call says what lint will say.
+    // (title is the summary). An unknown key is only a warning (another tool
+    // may own it), so the notice does not name the note.
     put(
         &store.join("m6/x-decisions.md"),
         "---\nkind: decision\ntitle: Effects use a fixed timestep.\npaths: [crates/fx]\n---\n\nBody.\n",
@@ -423,12 +424,7 @@ fn a_note_that_stops_loading_is_named_on_the_next_call() {
         problems.contains("m6/rule does not load: no header"),
         "{problems}"
     );
-    assert!(
-        problems.contains(
-            "m6/x-decisions loads, but: unknown key `paths` (remove it, or move it into the body)"
-        ),
-        "{problems}"
-    );
+    assert!(!problems.contains("m6/x-decisions"), "{problems}");
     let fetched = &got.get("notes").and_then(Value::as_array).unwrap()[0];
     assert_eq!(
         fetched.get("summary").and_then(Value::as_str),
@@ -444,13 +440,16 @@ fn a_note_that_stops_loading_is_named_on_the_next_call() {
         is_error && text.contains("Note problems: m6/broken does not load: status `weird`"),
         "{text}"
     );
-    // Lint reports the synonym as a warning and the unknown key as an error.
+    // Lint reports the synonym and the unknown key as warnings.
     let check = session.ok("relatum_check", r#"{"full":true}"#);
     let all = json::write_compact(&check);
+    let warnings = json::write_compact(check.get("warnings").unwrap());
+    let errors = json::write_compact(check.get("errors").unwrap());
     assert!(
-        all.contains("m6/x-decisions: unknown frontmatter key: paths"),
+        warnings.contains("m6/x-decisions: unknown frontmatter key: paths"),
         "{all}"
     );
+    assert!(!errors.contains("m6/x-decisions"), "{all}");
     assert!(
         all.contains("m6/x-decisions: title read as summary; rename the key to summary"),
         "{all}"

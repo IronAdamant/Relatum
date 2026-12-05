@@ -145,13 +145,5 @@ fn problem(root: &std::path::Path, id: &str, path: &std::path::Path) -> Option<S
     } else {
         String::new()
     };
-    Some(format!("{id} loads, but: {}{more}", explain(first)))
-}
-
-/// Add the next step to the lint messages an agent meets most on a hand-written note.
-fn explain(message: &str) -> String {
-    if let Some(key) = message.strip_prefix("unknown frontmatter key: ") {
-        return format!("unknown key `{key}` (remove it, or move it into the body)");
-    }
-    message.to_string()
+    Some(format!("{id} loads, but: {first}{more}"))
 }
