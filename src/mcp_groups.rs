@@ -538,7 +538,13 @@ fn project_root() -> Option<(PathBuf, bool)> {
 }
 
 fn stamp_at(root: &Path) -> Option<Stamp> {
-    let path = root.join("AGENTS.md");
+    let a = root.join("AGENTS.md");
+    let path = if a.is_file() {
+        a
+    } else {
+        let g = root.join("GEMINI.md");
+        if g.is_file() { g } else { a }
+    };
     let meta = std::fs::metadata(&path).ok()?;
     meta.is_file().then(|| Stamp {
         modified: meta.modified().ok(),
