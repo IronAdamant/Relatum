@@ -214,8 +214,9 @@ groups that are on and how to change them. A hidden tool is absent
 from `tools/list`, and calling it anyway returns one line saying which
 variable to change. An unknown name, or trying to disable `core`, stops
 the server at startup with exit code 2 and a one-line message, so the host
-shows it as failed. The `tools/list` result is 9548 bytes with every
-group on and 5079 bytes with `RELATUM_TOOLS=core` (1.4.0: 7592 and 4301).
+shows it as failed. The `tools/list` result is 10,086 bytes (10,120 bytes on
+the wire) with every group on and 5,617 bytes (5,651 bytes on the wire) with
+`RELATUM_TOOLS=core` (1.4.0: 7,592 and 4,301).
 `relatum_new` can supersede with `revise` off. The CLI ignores both
 variables.
 
