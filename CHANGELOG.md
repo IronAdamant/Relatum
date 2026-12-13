@@ -1,5 +1,45 @@
 # Changelog
 
+## 1.8.0 - 2026-12-14
+
+Section 2 evolution: heading-anchored section paging, negative-trigger routing
+frontmatter, store hygiene lints, two-tier durability split, `immutable: true`
+lock with store-pinned OpenSSH signature unlock, CLI `edit`/`search` parity,
+and Antigravity (AGY) `GEMINI.md` fallback. Tests are in
+`tests/section2_routing_lint.rs`, `tests/section2_lock_cli.rs`, and
+`tests/agents_md.rs`.
+
+- **Heading-anchored section paging (`<id>#<slug>` & `<id>#<slug>@<stamp>`).**
+  `relatum get` and `relatum_get` resolve H2 (`## `) sections outside fenced
+  code blocks by deterministic GitHub-style kebab-case slugs (with `-1`/`-2`
+  duplicate disambiguation), composable with `@stamp` pinning.
+- **Negative-trigger routing frontmatter.** Added first-class keys `use_for`,
+  `do_not_use_for`, and `route_to` (non-empty string or inline list),
+  surfaced in `ls` / `relatum_ls`, indexed by `relatum search`, and checked
+  by `check`.
+- **Section 2 store hygiene lints (`src/lint_rules.rs`).** Added thin
+  playbook H2 section warnings (`< 25` lines), `<id>#<slug>` cross-link
+  resolution errors, 3NF 8-gram word Jaccard overlap (`>= 0.05`) warnings
+  between `_shared/*` and task scopes, `> 400`-char mega-line warnings,
+  fixed-rule budget checks via `.budget` / `RELATUM_MAX_FIXED_RULE_BYTES`,
+  optional `.glossary` retired-synonym enforcement (`id:line`), and
+  `<note>.md.sig` sidecar checks on `immutable: true` notes.
+- **Two-tier durability split and `#153` read-side non-creation.** Supports
+  pairing a Git-tracked `.swarmnotes/_shared/` tier with an external
+  `$SWARMNOTES_DIR` scratch store (or `SWARMNOTES_SHARED_DIR`). Read calls
+  never create `.swarmnotes/` or any files on untouched repositories.
+- **`immutable: true` lock with store-pinned trust anchor.** Autonomous
+  writes (all MCP calls and CLI calls without `--sig`) fail closed on
+  `immutable: true` notes. CLI `relatum edit` and `relatum append` unlock
+  via `--sig` verified strictly against the store's canonical
+  `allowed_signers` file (rejecting symlinks or caller-overridden
+  `--signers`, delegating to `sigillum verify-sig` with direct `ssh-keygen
+  -Y` fallback over `sha256-c1` canonical bytes).
+- **CLI parity (`relatum edit`, `relatum search`) and AGY `GEMINI.md`
+  fallback.** Added `relatum edit` (avoiding stdin read when `--summary` or
+  `--tags` is supplied without `--body`) and ranked `relatum search`. MCP
+  tool-group config reads `AGENTS.md` first and falls back to `GEMINI.md`.
+
 ## 1.7.1 - 2026-12-06
 
 - **Windows: a read no longer fails while another writer replaces the
