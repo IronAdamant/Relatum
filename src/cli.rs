@@ -313,7 +313,13 @@ fn dispatch(
             let body = match body {
                 Some(val) if val == "-" => Some(stdin.to_string()),
                 Some(val) => Some(val),
-                None if !stdin_is_tty && !stdin.is_empty() => Some(stdin.to_string()),
+                None if summary.is_none()
+                    && tags.is_none()
+                    && !stdin_is_tty
+                    && !stdin.trim().is_empty() =>
+                {
+                    Some(stdin.to_string())
+                }
                 None => None,
             };
             let tags = tags.map(|csv| {
@@ -464,7 +470,12 @@ pub fn main_from_env(args: &[String], prog_name: &str) -> i32 {
         }) => file == "-",
         Parsed::Run(Command::New { body: None, .. }) => true,
         Parsed::Run(Command::Append { body: None, .. }) => true,
-        Parsed::Run(Command::Edit { body: None, .. }) => true,
+        Parsed::Run(Command::Edit {
+            summary: None,
+            body: None,
+            tags: None,
+            ..
+        }) => true,
         Parsed::Run(Command::Edit {
             body: Some(val), ..
         }) => val == "-",

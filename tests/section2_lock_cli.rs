@@ -474,3 +474,114 @@ fn immutable_lock_blocks_autonomous_edits_and_unlocks_with_ssh_sig() {
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(key_dir);
 }
+
+#[test]
+fn cli_edit_does_not_hang_or_overwrite_body_on_non_tty_stdin() {
+    let dir = scratch("edit-stdin");
+    assert_eq!(cli(&dir, &["init"], &[], None).0, 0);
+    assert_eq!(
+        cli(
+            &dir,
+            &[
+                "new",
+                "m/note",
+                "--kind",
+                "decision",
+                "--summary",
+                "Original",
+                "--body",
+                "Keep this body.",
+                "--author",
+                "alice",
+            ],
+            &[],
+            None,
+        )
+        .0,
+        0
+    );
+
+    // Piped CRLF (like PowerShell `'' | relatum edit --summary ...`) must not fail with `empty body`.
+    let (code, _, err) = cli(
+        &dir,
+        &[
+            "edit",
+            "m/note",
+            "--author",
+            "alice",
+            "--summary",
+            "Trimmed",
+        ],
+        &[],
+        Some("\r\n"),
+    );
+    assert_eq!(code, 0, "{err}");
+    let disk = fs::read_to_string(dir.join(".swarmnotes/m/note.md")).unwrap();
+    assert!(disk.contains("Keep this body."), "{disk}");
+
+    // Piped non-empty text alongside --summary must NOT silently overwrite the body.
+    let (code, _, err) = cli(
+        &dir,
+        &[
+            "edit",
+            "m/note",
+            "--author",
+            "alice",
+            "--summary",
+            "Still kept",
+        ],
+        &[],
+        Some("stray outer pipe text\n"),
+    );
+    assert_eq!(code, 0, "{err}");
+    let disk = fs::read_to_string(dir.join(".swarmnotes/m/note.md")).unwrap();
+    assert!(
+        disk.contains("Keep this body.") && !disk.contains("stray outer"),
+        "{disk}"
+    );
+
+    // Open unclosed stdin pipe must NOT hang when --summary is given.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_relatum"))
+        .args([
+            "edit",
+            "m/note",
+            "--author",
+            "alice",
+            "--summary",
+            "No hang",
+        ])
+        .current_dir(&dir)
+        .env_remove("SWARMNOTES_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _held_open = child.stdin.take().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "relatum edit hung waiting for stdin EOF"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert!(status.success());
+    drop(_held_open);
+
+    // Implicit stdin still updates body when --summary, --body, and --tags are all omitted.
+    let (code, _, err) = cli(
+        &dir,
+        &["edit", "m/note", "--author", "alice"],
+        &[],
+        Some("Implicit piped body.\n"),
+    );
+    assert_eq!(code, 0, "{err}");
+    let disk = fs::read_to_string(dir.join(".swarmnotes/m/note.md")).unwrap();
+    assert!(disk.contains("Implicit piped body."), "{disk}");
+
+    let _ = fs::remove_dir_all(dir);
+}
