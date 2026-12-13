@@ -4,12 +4,27 @@ Formerly Examen.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Pass-by-reference notes for agent swarms.**
+**A shared reference binder for AI coding assistants—so you write every rule once and never copy-paste it again.**
 
-When an agent spawns subagents, it usually pastes the same decisions,
-constraints, and conventions into every spawn prompt. Relatum lets the
-parent write each fact **once** as a short note, then send each child a
-brief that names note IDs:
+When an AI coding assistant spins up helper agents to work on different parts of a project, it usually pastes the same project rules, coding conventions, and architecture decisions into every single prompt. That wastes context, drifts out of sync the moment a decision changes, and leaves each helper blind to what its teammates just discovered.
+
+Relatum replaces copy-pasted prompt sprawl with **pass-by-reference notes**.
+
+## Why It Matters (Plain English)
+
+Think of Relatum like a **shared team binder with numbered tabs and tamper-evident receipts**, right inside your project:
+
+- **Write each rule once, link it everywhere:** Instead of pasting 10 paragraphs of rules into five different agent briefs, the lead assistant puts each rule in a short note and hands each helper a 4-line checklist naming which notes to read.
+- **Read only the exact section you need:** If a playbook has ten sections, an assistant can pull just one section (`playbook#error-handling`) instead of loading the entire document into memory.
+- **Built-in routing prevents guesswork:** Notes can declare when to use them (`use_for`), when *not* to use them (`do_not_use_for`), and where to go instead (`route_to`), so assistants stop applying the wrong rule to the wrong task.
+- **Locked core rules stay safe from autonomous edits:** Mark critical team policies as `immutable: true` and AI agents cannot alter or overwrite them—only a human with a verified cryptographic signature can unlock an edit via the command line.
+- **No silent drift between briefs and reality:** Every note gets an automatic integrity stamp. If a decision changes after a helper agent received its brief, the helper is automatically warned before acting on stale instructions.
+- **Clean separation between team memory and scratch work:** Keep durable team rules tracked in Git while routing noisy per-session scratch notes to a separate folder—and inspecting an empty repo never leaves behind stray folders.
+- **Fast, local, zero-bloat:** One tiny standalone Rust binary (standard library only, no Cargo crates). No cloud service, no account, no database server.
+
+### Everyday Example
+
+Instead of a huge prompt full of pasted rules, a lead assistant hands a helper a brief like this:
 
 ```
 Task: add retry logic to src/acme/net/client.py per the retry decision.
@@ -18,15 +33,24 @@ Your scope: net/client
 Done when: client retries per the decision; existing tests still pass.
 ```
 
-Children read what they are told to, write findings and dead ends back as
-notes, and return short reports that cite note IDs. Siblings see each
-other's findings, and a later session can pick the work up cold from the
-same files.
+The helper reads only the notes listed (or just the exact `#section` it needs), records its findings and dead ends in its own scope folder, and returns a short report citing note IDs. Teammates see those findings immediately, and tomorrow's session picks up cold from the same markdown files.
 
-Relatum is one small Rust binary (standard library only, no Cargo crates) with a
-CLI and a stdio MCP server over the same files. No service, no account.
+---
 
-## How it works
+## Technical Reference
+
+> **AI coding agents:** Read [AGENTS.md](AGENTS.md) for the single-file repository guide, module map, hard invariants, Section 2 schemas, and exact build/test commands. To teach agents in *your* project the Relatum protocol, copy [AGENTS.snippet.md](AGENTS.snippet.md) into your `AGENTS.md` / `CLAUDE.md` or install [skills/relatum/SKILL.md](skills/relatum/SKILL.md).
+
+### Architecture & Zero-Dependency Guarantee
+
+Relatum (`v1.8.0`) is one std-only Rust crate (standard library only, no Cargo crates; `Cargo.lock` holds strictly 1 package) shipping:
+
+- `relatum` — CLI binary (`swarmnotes` is kept as an alias)
+- `relatum-mcp` — stdio JSON-RPC 2.0 MCP server (`relatum mcp` runs the same server)
+
+Both surfaces operate directly over plain markdown files in `.swarmnotes/` (resolved by walking up from the working directory, or via `$SWARMNOTES_DIR`). Any agent that can read files can participate even without MCP or CLI tools. Full format, protocol, and lint specification: **[SPEC.md](SPEC.md)**.
+
+### How the Store Works
 
 ```
 .swarmnotes/
@@ -35,76 +59,48 @@ CLI and a stdio MCP server over the same files. No service, no account.
   net/client/timeout-bug.md      <- written back by a child in scope net/client
 ```
 
-- A note is markdown with a little frontmatter (`kind`, `summary`,
-  `author`, `updated`, `tags`). Its ID is its path.
-- Parents write `decision`, `constraint`, `convention`, `context`, and
-  `format` notes. Children write `finding` and `attempt` notes in their own
-  scope.
-- A summary is one line of up to 200 characters; the body holds the rest.
-- Creating a note never overwrites one. To change your mind, write a new
-  note and `supersede` the old ID (or pass `--supersedes OLD` to `new`, one
-  step); `get` on the old ID follows the chain.
-  For handoffs written as deltas, `relatum_get` with `include_superseded`
-  also returns the notes the live one replaced.
-- `ls --since 2026-11-06` lists what was written or changed since local
-  midnight that day; a time such as `2026-11-06T09:30:00Z` or
-  `2026-11-06T09:30+11:00` works too.
-- Every write lands whole, so agents in parallel never read a half-written
-  note.
-- `new --batch FILE` writes several notes from a JSON array, all or none.
-  `ls --bodies` prints each note's body too, so one call reads a scope.
-- A running record (a lane's decisions, appended all day) is a `log` note:
-  `relatum append ID --heading "..."` adds a dated section, and
-  `relatum get ID --last 2` (or `relatum_get` with `last: 2`) reads only the
-  end. A log has no word limit and is not a rule.
-- Working files do not belong in the store, but if they are there, list
-  their folders in `.swarmnotes/.relatumignore` (one path per line, `*`
-  within a name, a trailing `/` for a folder) or put an empty `.not-notes`
-  file in the folder. Excluded files are invisible to every command and to
-  lint. Names starting with `.` are never notes.
-- `check` lints the store. `check --summary` (and `relatum_check` by
-  default) answers in a few kilobytes however large the store is: counts by
-  problem and by folder, two examples of each, what to do, and
-  `.relatumignore` lines for folders where nothing looks like a note.
-- A hand-written header with `title` instead of `summary` still loads (the
-  title is the summary, and lint warns). A key Relatum does not know
-  (another tool's, such as a harness field) is kept verbatim and in place
-  whenever Relatum rewrites the note, is a lint warning, and never stops a
-  note from loading. Over MCP, the next call after a note file changed names
-  it if it no longer loads or has a lint error.
-- Every note has a **stamp**, the Sigillum `sha256-c1` stamp of its file,
-  computed when it is read or written and never stored. `relatum_get`
-  returns it (`relatum get ID --stamp` prints it), and every write reply
-  lists each note written as `relatum:<id>` with its stamp. A brief can pin
-  a note to the version it was written against,
-  `Read first: net/retry-decision@sha256-c1:...`; reading the pinned id
-  returns the note with `changed_since_brief: true` if it was edited or
-  replaced since, so the child knows before acting on it.
-- A note copied in by another tool (Libellus's promote) records where it
-  came from in `source` (`libellus:main/retry-q`) and `source_stamp`; lint
-  checks both.
-- `relatum ready --json` prints one line saying whether the store is usable
-  (`ready`, `missing`, `damaged`, with counts or the first cause), for hosts
-  such as Mem-Harness.
+- **Note structure:** Markdown with YAML-style frontmatter (`kind`, `summary`, `author`, `updated`, `tags`, plus optional `status`, `superseded_by`, `source`, `source_stamp`, `use_for`, `do_not_use_for`, `route_to`, `immutable`). ID = relative path without `.md`.
+- **Kinds:** Parent rules (`decision`, `constraint`, `convention`, `context`, `format`), child outputs (`finding`, `attempt`), and append-only running records (`log`, appended with `append` and paged with `--last N` / `last: N`, no word limit).
+- **Summaries & atomicity:** Summaries are one line (`<= 200` chars); bodies target `<= 300` words (except `log`). Every write lands atomically via temp-file rename; Windows reads retry briefly on concurrent replacement. Creating a note never overwrites an existing ID; use `supersede` (or `--supersedes` / `supersedes` on `new`) to replace a note while `get` follows `superseded_by` (up to 32 hops; `include_superseded` returns the delta chain).
+- **Unknown frontmatter preservation:** Unknown keys, comments, and blank lines in frontmatter are preserved verbatim and in place on rewrites (lint warning only, never load-blocking).
+- **Sigillum stamps (`sha256-c1`):** Computed on read/write using an unedited embedded copy of Sigillum's `src/sigillum_core.rs` (never stored in the file). Pin briefs as `id@sha256-c1:...` or pass `expect`: if the note drifted since briefing, `get` returns `changed_since_brief: true`. Promoted notes from Libellus carry `source` (`libellus:<agent>/<id>`) and `source_stamp`, both validated by `check`.
+- **Exclusions & readiness:** Ignore working directories via `.swarmnotes/.relatumignore` or `.not-notes` marker files. Names starting with `.` are never notes. `relatum ready --json` reports store readiness (`ready`, `missing`, `damaged`) for hosts such as Mem-Harness.
 
-The store is the nearest `.swarmnotes/` walking up from the working
-directory, or `$SWARMNOTES_DIR`. Any agent that can read files can take
-part, with or without the tools. The full format, the parent/child
-protocol, and the lint rules are in **[SPEC.md](SPEC.md)**.
+### What's New in `v1.8.0` (Section 2 Evolution)
 
-## Install
+1. **Heading-anchored section paging (`<id>#<slug>` and `<id>#<slug>@<stamp>`):**
+   - `relatum get` and `relatum_get` resolve H2 (`## `) headings outside fenced code blocks by deterministic GitHub-style kebab-case slugs (with `-1`, `-2` disambiguation on duplicates).
+   - Composes cleanly with stamp pinning (`net/playbook#retries@sha256-c1:...`) so agents read one section while still verifying whole-note integrity.
+2. **Negative-trigger routing frontmatter:**
+   - First-class keys `use_for`, `do_not_use_for`, and `route_to` (non-empty string or inline list) surfaced in `ls` / `relatum_ls` rows and searchable via `relatum search`, validated by `check`.
+3. **Section 2 store hygiene lints (`relatum check` / `relatum_check`):**
+   - Thin playbook H2 section warning (`< 25` lines on non-log, non-superseded notes).
+   - 100% `<id>#<slug>` cross-link verification (error on broken target note or unknown section slug).
+   - 3NF duplication check: 8-gram word Jaccard overlap (`>= 0.05`) flagging `_shared/*` copy-paste into task scopes.
+   - Mega-line prose warning (`> 400` chars outside code fences and Markdown tables).
+   - Fixed-rule brief-floor budget check via `.budget` (`max_fixed_rule_bytes`) or `RELATUM_MAX_FIXED_RULE_BYTES`.
+   - Retired-synonym enforcement via optional `.glossary` file reporting exact `id:line`.
+   - Detached signature sidecar verification (`<note>.md.sig`) for `immutable: true` notes.
+4. **Two-tier durability split & `#153` read-side non-creation:**
+   - Combine a Git-tracked durable `.swarmnotes/_shared/` tier with an external `$SWARMNOTES_DIR` scratch store (or explicit `SWARMNOTES_SHARED_DIR`).
+   - All read-side operations (`ls`, `get`, `search`, `check`, `ready`, MCP reads) strictly avoid creating `.swarmnotes/` or any files on untouched repositories (`#153`).
+5. **`immutable: true` lock with store-pinned trust anchor:**
+   - Autonomous edits, supersedes, and log appends to `immutable: true` notes fail closed across all MCP calls and plain CLI calls.
+   - Human operators unlock via CLI `relatum edit` / `relatum append` with `--sig <file>` (and optional `--namespace`, default `sigillum`), verified strictly against the store's canonical `allowed_signers` file (symlinked or mismatched `--signers` paths are rejected fail-closed; delegates to `sigillum verify-sig` or falls back directly to OS `ssh-keygen -Y` over `sha256-c1` canonical bytes).
+6. **CLI parity (`relatum edit`, `relatum search`) & AGY `GEMINI.md` fallback:**
+   - Full CLI support for `relatum edit` (with `--author`, `--summary`, `--body`, `--tags`, `--sig`, `--signers`, `--namespace`) and `relatum search` (ranked text search across IDs, summaries, tags, routing keys, and bodies with `--scope`, `--kind`, `--tag`, `--all`, `--limit`, `--json`).
+   - MCP `agent-tools` group config reads `AGENTS.md` first and falls back cleanly to `GEMINI.md` for Antigravity (AGY) workspaces.
+
+### Install
 
 ```sh
 npm install -g @iron_adamant/relatum      # relatum, relatum-mcp, swarmnotes on PATH
 npx -y @iron_adamant/relatum --help       # or run it without installing
 ```
 
-The npm package is a small launcher with no dependencies; npm installs the
-one prebuilt binary for this OS and CPU (`@iron_adamant/relatum-<os>-<arch>`:
-Linux and macOS on x64 or arm64, Windows on x64), published with
-provenance from this repository's release workflow. From 1.7.0 the server
-is also listed in the MCP Registry as `io.github.IronAdamant/relatum`. As
-an MCP server through npm, with nothing installed first:
+The npm package is a zero-dependency launcher installing the single prebuilt platform binary (`@iron_adamant/relatum-<os>-<arch>`: Linux/macOS x64 & arm64, Windows x64), published with provenance. Also listed in the MCP Registry as `io.github.IronAdamant/relatum`.
+
+Run via `npx` with nothing installed first:
 
 ```json
 {
@@ -117,12 +113,7 @@ an MCP server through npm, with nothing installed first:
 }
 ```
 
-After `npm install -g`, `"command": "relatum-mcp"` works as in
-[MCP setup](#mcp-setup).
-
-Or download an archive for Linux or macOS (x64, arm64) or Windows (x64) from
-[Releases](https://github.com/IronAdamant/Relatum/releases) and check it
-against `SHA256SUMS`. Or build it (Rust 1.83 or newer):
+Or download release archives from [Releases](https://github.com/IronAdamant/Relatum/releases) (verified with `SHA256SUMS`), or build from source (Rust 1.83+):
 
 ```sh
 git clone https://github.com/IronAdamant/Relatum
@@ -130,16 +121,11 @@ cd Relatum
 cargo build --release --locked   # target/release/relatum and relatum-mcp
 ```
 
-Each install gives `relatum` (CLI), `relatum-mcp` (MCP server; `relatum mcp`
-is the same), and `swarmnotes` (the old CLI name). `--version` on any of
-them prints the version. Relatum is not on
-crates.io or PyPI; the unscoped `examen` packages there and on npm are
-unrelated projects.
+Relatum is not on crates.io or PyPI; unscoped `examen` packages elsewhere are unrelated projects.
 
-## MCP setup
+### MCP Setup
 
-Claude Code (`.mcp.json` in the project) or Claude Desktop
-(`claude_desktop_config.json`):
+Claude Code (`.mcp.json`) or Claude Desktop (`claude_desktop_config.json`):
 
 ```json
 {
@@ -154,11 +140,10 @@ Claude Code (`.mcp.json` in the project) or Claude Desktop
 }
 ```
 
-From the shell: `claude mcp add relatum -- relatum-mcp`. With npm only, use
-`"command": "npx", "args": ["-y", "@iron_adamant/relatum", "mcp"]`.
-`SWARMNOTES_DIR` is needed only when the host does not start the server
-inside the project. Cursor (`.cursor/mcp.json`) takes the same JSON without
-`"type"`. Grok Build (`.grok/config.toml`):
+- Claude Code CLI: `claude mcp add relatum -- relatum-mcp`
+- Antigravity (AGY): `agy mcp add relatum -- relatum-mcp`
+- Cursor (`.cursor/mcp.json`): same JSON without `"type"`
+- Grok Build (`.grok/config.toml`):
 
 ```toml
 [mcp_servers.relatum]
@@ -167,33 +152,17 @@ args = []
 env = { SWARMNOTES_DIR = "/absolute/path/to/project/.swarmnotes" }
 ```
 
-Tools: `relatum_init`, `relatum_ls`, `relatum_get`, `relatum_new`,
-`relatum_edit`, `relatum_supersede`, `relatum_check`, `relatum_append`.
-Results are compact JSON, and errors say what to call next. Each call is a
-model turn, so the tools save turns: `relatum_new` takes `supersedes`
-(replace a note in one call) and `notes` (several notes in one call, all or
-none), and `relatum_ls` takes `include_bodies` (list and read in one call).
-The first `relatum_new` in a project with no store creates it (where
-`relatum_init` would) and says so in its reply; so does the CLI's
-`relatum new` (one line on stderr). `relatum_ls`, `relatum_get`
-and `relatum_check` carry `readOnlyHint`. Behind Mem-Harness
-(`MEM_HARNESS=1`) hints name tools with `MEM_HARNESS_TOOL_PREFIX` and leave
-out standalone setup advice; a hint never names a tool that is switched
-off. Each tool's description says when it beats grep or
-asking (handoff notes after a context refresh, api notes between agents).
-To teach agents the protocol, paste
-[AGENTS.snippet.md](AGENTS.snippet.md) into the project's `CLAUDE.md` or
-`AGENTS.md`, or install [skills/relatum](skills/relatum/SKILL.md).
+`SWARMNOTES_DIR` is needed only when the host does not start the server inside the project (or when using the two-tier durability split).
 
-## Tool groups
+**MCP Tools (8 tools):** `relatum_init`, `relatum_ls`, `relatum_get`, `relatum_new`, `relatum_edit`, `relatum_supersede`, `relatum_check`, `relatum_append`.
+- `relatum_ls`, `relatum_get`, and `relatum_check` carry `readOnlyHint: true`.
+- `relatum_ls` with `include_bodies` caps single bodies at `4,000` chars and total payload at `40,000` chars (marking `truncated: true`).
+- Behind Mem-Harness (`MEM_HARNESS=1`), hints honour `MEM_HARNESS_TOOL_PREFIX` and omit standalone setup text or disabled tools.
+- The first `relatum_new` (or CLI `relatum new`) creates `.swarmnotes/` automatically; read calls never create it.
 
-Each MCP tool belongs to one group, so an agent can drop the parts it does
-not use. Set these in the server's `env` (names are case-insensitive,
-comma-separated, and may be groups or tool names):
+### Tool Groups & Wire Budgets
 
-- `RELATUM_TOOLS`: allowlist; only these are exposed, plus `core`. `all`
-  means everything.
-- `RELATUM_DISABLE`: hide these, applied after `RELATUM_TOOLS`.
+Hide unused tool groups via `RELATUM_TOOLS` (allowlist, always includes `core`; `all` enables all) and `RELATUM_DISABLE` (applied after `RELATUM_TOOLS`):
 
 | Group | Tools | Overlaps with |
 |---|---|---|
@@ -207,25 +176,13 @@ comma-separated, and may be groups or tool names):
 "env": { "RELATUM_DISABLE": "lint,setup" }
 ```
 
-With neither set and no `agent-tools` lines for `relatum`, the server's
-output is as before, except that it advertises `tools.listChanged`. Once
-something is set, the initialize instructions end with one line naming the
-groups that are on and how to change them. A hidden tool is absent
-from `tools/list`, and calling it anyway returns one line saying which
-variable to change. An unknown name, or trying to disable `core`, stops
-the server at startup with exit code 2 and a one-line message, so the host
-shows it as failed. The `tools/list` result is 10,086 bytes (10,120 bytes on
-the wire) with every group on and 5,617 bytes (5,651 bytes on the wire) with
-`RELATUM_TOOLS=core` (1.4.0: 7,592 and 4,301).
-`relatum_new` can supersede with `revise` off. The CLI ignores both
-variables.
+- **MCP `tools/list` size:** The `tools/list` result is 10,086 bytes (10,120 bytes on the wire) with every group on and 5,617 bytes (5,651 bytes on the wire) with `RELATUM_TOOLS=core` (1.4.0: 7,592 and 4,301).
+- Invalid env names or disabling `core` exits with code `2` at startup.
+- `relatum_new` can still supersede when `revise` is off. The CLI ignores both variables.
 
-### Choosing groups
+#### Choosing Groups in `AGENTS.md` (or `GEMINI.md`)
 
-Agents choose the groups per project in the project's `AGENTS.md`
-(the directory that holds `.swarmnotes/`, or the server's working
-directory). The server reads the first fenced block tagged `agent-tools`
-and only the lines for `relatum`:
+Agents can configure tool groups per project in the first fenced `agent-tools` block of `AGENTS.md` (with `GEMINI.md` fallback). The server stats the file on each request and emits `notifications/tools/list_changed` mid-session when the active surface changes:
 
 ````markdown
 ```agent-tools
@@ -234,18 +191,9 @@ relatum: disable lint, setup
 ```
 ````
 
-`relatum: tools <list>` is an allowlist; `relatum: disable <list>` hides
-groups or tools. Names are those of the env variables, separated by commas
-or spaces. Per key, `RELATUM_TOOLS` overrides the `tools` line and
-`RELATUM_DISABLE` overrides the `disable` line. A mistake in the file never
-stops the server: the line is ignored and a warning appears in the
-initialize instructions. The server stats AGENTS.md on every request; when
-the block changes the tool set, it sends `notifications/tools/list_changed`
-(it advertises `tools.listChanged`), so the client refetches the list
-mid-session. [AGENTS.snippet.md](AGENTS.snippet.md) has a short
-decision table for agents.
+Per key, `RELATUM_TOOLS` overrides `relatum: tools` and `RELATUM_DISABLE` overrides `relatum: disable`. Syntax errors in `AGENTS.md`/`GEMINI.md` never crash the server—they surface as warnings in `initialize` instructions.
 
-## Example
+### CLI Examples
 
 ```sh
 relatum init
@@ -253,35 +201,36 @@ relatum new net/retry-decision --kind decision --author parent \
   --summary "Exponential backoff, max 4 attempts" \
   --body "Base 200ms, factor 2, full jitter. Retry only 502/503/504."
 
-# a child, in any subdirectory, later or in parallel
+# Child reading a whole note, a pinned note, or a single H2 section
 relatum get net/retry-decision _shared/report-format
-relatum new net/client/timeout-bug --kind finding --author worker-a \
-  --summary "Timeouts were not retried" --body "client.py:88 caught them first."
+relatum get net/playbook#retries@sha256-c1:... --stamp
 
-# the parent
-relatum ls net                     # id, kind, summary
-relatum ls net --bodies            # and each body, in one call
+# Search across ids, summaries, tags, routing metadata, and bodies
+relatum search "backoff" --scope net --json
+
+# Edit in place (or unlock an immutable note with human-signed OpenSSH sig)
+relatum edit net/retry-decision --author parent --summary "Exponential backoff, max 6 attempts"
+relatum edit _shared/kernel-rule --author parent --body "Updated policy" \
+  --sig .swarmnotes/_shared/kernel-rule.md.sig
+
+# Listing, superseding, batch writes, logs, and lint
+relatum ls net --bodies --since 2026-11-06
 relatum new net/retry-v2 --kind decision --author parent \
   --summary "Max 6 attempts" --body "Upstream raised its limit." \
-  --supersedes net/retry-decision  # or: relatum supersede OLD NEW
+  --supersedes net/retry-decision
+relatum append net/lane-log --heading "Retry limit raised" --body "Updated client."
+relatum get net/lane-log --last 2
 echo '[{"id": "net/api", "kind": "context", "summary": "Client API",
         "body": "retry(fn, attempts=6)"}]' | relatum new --batch -
-relatum check
+relatum check --summary
+relatum ready --json
 ```
 
-[examples/retry-swarm](examples/retry-swarm/WALKTHROUGH.md) walks through a
-parent and three children. [templates/](templates/) has a blank brief and
-note.
+See [examples/retry-swarm/WALKTHROUGH.md](examples/retry-swarm/WALKTHROUGH.md) and [templates/](templates/).
 
-## Benchmarks
+### Benchmarks
 
-Relatum 1.5.0 release build on the GitHub Actions runners, medians with
-one warmup run dropped (`bench/recorded.txt`). The small store has 30
-notes, the large store 2000, and the big check store 8000, each plus the
-report note. `ls`, `get`, and `check` read that store. `new` and
-`supersede` run on a copy. The MCP row is one process start, an initialize
-request, and one `ls` call. Memory is the peak resident set of `check` on
-the big store.
+Relatum 1.5.0 release build on GitHub Actions runners, medians with one warmup run dropped (`bench/recorded.txt`). Small store = 30 notes, large = 2000, big check = 8000, each plus the report note. Memory = peak RSS of `check` on the big store.
 
 | Row | Linux | macOS | Windows |
 |---|---:|---:|---:|
@@ -302,32 +251,18 @@ the big store.
 | check big | 48.9 ms | 166.5 ms | 185.8 ms |
 | memory check big (RSS) | 7216 KB | 7056 KB | 9124 KB |
 
-`cargo run --release --locked --example bench -- target/release/relatum
-target/release/relatum-mcp` measures again and fails when a row is several
-times slower than these figures (see [CONTRIBUTING.md](CONTRIBUTING.md)).
-CI runs it on every pull request.
+Re-run locally (CI runs on every PR; see [CONTRIBUTING.md](CONTRIBUTING.md)):
 
-## Coming from Examen
+```sh
+cargo run --release --locked --example bench -- target/release/relatum target/release/relatum-mcp
+```
 
-Relatum is the Rust rewrite of Examen 0.3.0 (Python). Examen is frozen,
-unsupported, and not part of this repository. Relatum reads the same
-`.swarmnotes/` files and honours `SWARMNOTES_DIR`, with no migration. The
-CLI is `relatum` (`swarmnotes` still works) and the MCP tools are
-`relatum_*` instead of `examen_*`. What changed for an Examen user:
+### Coming from Examen
 
-- MCP argument errors are one line that says what to send, instead of
-  pydantic's multi-line report.
-- Tool results are compact JSON; tool descriptions say when to use each
-  tool.
-- A summary may be up to 200 characters (Examen: 100) and must be one line.
-- New: `relatum_edit`, `relatum_append` and the `log` kind, `supersedes`
-  and `notes` on `relatum_new`, `include_bodies`, `limit`, `since` and
-  `details` on `relatum_ls`, `last` on `relatum_get`, a summary from
-  `relatum_check`, `relatum ready`, `.relatumignore`, and `--version`.
-- The first `relatum new` or `relatum_new` with no store creates it where
-  `init` would; Examen refused and asked for `init`.
+Relatum is the Rust rewrite of Examen 0.3.0 (Python). Examen is frozen, unsupported, and not part of this repository. Relatum reads the same `.swarmnotes/` files and honours `SWARMNOTES_DIR` with no migration. The CLI is `relatum` (`swarmnotes` still works) and the MCP tools are `relatum_*`. Key upgrades: one-line MCP errors, compact JSON output, 200-char summaries, `edit`/`search`/`append`/`ready`, section anchors, routing metadata, Section 2 lints, two-tier durability split, `immutable: true` lock, `.relatumignore`, and auto-init on first `new`.
 
-Changes are in [CHANGELOG.md](CHANGELOG.md).
-## License
+Full release history: [CHANGELOG.md](CHANGELOG.md).
+
+### License
 
 MIT. See [LICENSE](LICENSE).
