@@ -28,6 +28,14 @@ pub struct Row {
     /// Filled only when `LsQuery::bodies` is set: the note's stamp (the
     /// `sha256-c1` stamp of the whole file, whatever the body cut).
     pub stamp: Option<String>,
+    /// Optional routing triggers (`use_for`) from frontmatter.
+    pub use_for: Option<Vec<String>>,
+    /// Optional negative triggers (`do_not_use_for`) from frontmatter.
+    pub do_not_use_for: Option<Vec<String>>,
+    /// Optional routing redirect target(s) (`route_to`) from frontmatter.
+    pub route_to: Option<Vec<String>>,
+    /// True when the note sets `immutable: true`.
+    pub immutable: bool,
 }
 
 /// `ls` with bodies returns at most this many characters of one body. The
@@ -271,8 +279,9 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
             item.tags,
         )
         .map_err(|err| at(index, err))?;
-        let path = store::note_path(root, &item.id).map_err(|err| at(index, err))?;
-        if let Some(why) = store::excluded_id(root, &item.id) {
+        let (eff_root, path) =
+            store::resolve_write_path(root, &item.id).map_err(|err| at(index, err))?;
+        if let Some(why) = store::excluded_id(&eff_root, &item.id) {
             return Err(at(
                 index,
                 NoteError::new(format!(
@@ -290,6 +299,13 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
             ));
         }
         if path.exists() {
+            if path.is_file() {
+                if let Ok(existing) = meta::read_note_text(&path) {
+                    if meta::parse(&existing).is_immutable() {
+                        return Err(at(index, crate::sig::immutable_refusal(&item.id)));
+                    }
+                }
+            }
             return Err(at(
                 index,
                 NoteError::new(format!(
@@ -358,7 +374,7 @@ fn plan_supersede(
     if old == new {
         return Err(fail("a note cannot supersede itself".to_string()));
     }
-    let path = store::note_path(root, old).map_err(|err| fail(err.message))?;
+    let (_, path) = store::resolve_read_path(root, old).map_err(|err| fail(err.message))?;
     if !path.is_file() {
         return Err(fail(format!("no such note: {old}")));
     }
@@ -372,6 +388,9 @@ fn plan_supersede(
     }
     let before = std::fs::read(&path).map_err(|err| fail(err.to_string()))?;
     let mut note = meta::parse(&meta::read_note_text(&path).map_err(|err| fail(err.message))?);
+    if note.is_immutable() {
+        return Err(crate::sig::immutable_refusal(old));
+    }
     if note.get_str("status") == Some("superseded") {
         let next = note.get_str("superseded_by").unwrap_or("?");
         return Err(fail(format!(
@@ -513,6 +532,10 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
                 .then(|| note.body.trim_end_matches('\n').to_string()),
             truncated: false,
             stamp: query.bodies.then(|| stamp::of_text(&text)),
+            use_for: note.list_field("use_for"),
+            do_not_use_for: note.list_field("do_not_use_for"),
+            route_to: note.list_field("route_to"),
+            immutable: note.is_immutable(),
         });
     }
     let mut more = 0;
@@ -717,6 +740,17 @@ pub fn edit_note(
     author: &str,
     change: NoteEdit,
 ) -> NoteResult<(String, String)> {
+    edit_note_with_unlock(root, note_id, author, change, None)
+}
+
+/// `edit_note` with optional CLI detached-signature unlock for `immutable: true` notes.
+pub fn edit_note_with_unlock(
+    root: &Path,
+    note_id: &str,
+    author: &str,
+    change: NoteEdit,
+    unlock: Option<&crate::sig::Unlock<'_>>,
+) -> NoteResult<(String, String)> {
     let author = author.trim();
     if author.is_empty() {
         return Err(NoteError::new("empty author"));
@@ -726,8 +760,9 @@ pub fn edit_note(
             "nothing to change: pass summary, body, or tags",
         ));
     }
-    let path = store::note_path(root, note_id)?;
+    let (_, path) = store::resolve_read_path(root, note_id)?;
     let mut note = store::load(root, note_id)?;
+    crate::sig::check_immutable_write(note_id, &path, note.is_immutable(), unlock)?;
     if note.get_str("status") == Some("superseded") {
         let next = note.get_str("superseded_by").unwrap_or("?");
         return Err(NoteError::new(format!(
@@ -779,11 +814,23 @@ pub fn supersede_note_stamped(
     old: &str,
     new: &str,
 ) -> NoteResult<(String, String, String)> {
+    supersede_note_with_unlock(root, old, new, None)
+}
+
+/// `supersede_note_stamped` with optional CLI detached-signature unlock for
+/// `immutable: true` notes.
+pub fn supersede_note_with_unlock(
+    root: &Path,
+    old: &str,
+    new: &str,
+    unlock: Option<&crate::sig::Unlock<'_>>,
+) -> NoteResult<(String, String, String)> {
     if old == new {
         return Err(NoteError::new("a note cannot supersede itself"));
     }
-    let path = store::note_path(root, old)?;
+    let (_, path) = store::resolve_read_path(root, old)?;
     let mut note = store::load(root, old)?;
+    crate::sig::check_immutable_write(old, &path, note.is_immutable(), unlock)?;
     let resolved = resolve(root, new)?;
     if resolved.chain.iter().any(|id| id == old) {
         let mut shown = vec![old.to_string()];
@@ -857,11 +904,23 @@ pub fn format_ls(rows: &[Row]) -> String {
         out.push_str("  ");
         out.push_str(&row.summary);
         out.push_str(&mark);
+        if row.immutable {
+            out.push_str(" [immutable]");
+        }
         if let Some(details) = &row.details {
             if let Some(author) = &details.author {
                 out.push_str(&format!("  by {author}"));
             }
             out.push_str(&format!("  at {}", details.modified));
+            if let Some(use_for) = &row.use_for {
+                out.push_str(&format!("  use_for=[{}]", use_for.join(", ")));
+            }
+            if let Some(do_not) = &row.do_not_use_for {
+                out.push_str(&format!("  do_not_use_for=[{}]", do_not.join(", ")));
+            }
+            if let Some(route_to) = &row.route_to {
+                out.push_str(&format!("  route_to=[{}]", route_to.join(", ")));
+            }
         }
         out.push('\n');
     }

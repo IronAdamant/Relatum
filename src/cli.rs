@@ -174,12 +174,14 @@ fn dispatch(
         } => {
             let root = store::find_root()?;
             let mut failed = false;
-            for (index, requested) in ids.iter().enumerate() {
-                let (id, pinned) = crate::stamp::split_pinned(requested);
+            let mut printed = 0usize;
+            for requested in &ids {
+                let (id_and_anchor, pinned) = crate::stamp::split_pinned(requested);
+                let (id, anchor) = crate::section::split_anchor(id_and_anchor);
                 let pinned = match pinned.map(crate::stamp::parse_expect).transpose() {
                     Ok(pinned) => pinned.map(|pinned| pinned.to_string()),
                     Err(error) => {
-                        err.push_str(&format!("{prog_name}: {id}@...: {error}\n"));
+                        err.push_str(&format!("{prog_name}: {id_and_anchor}@...: {error}\n"));
                         failed = true;
                         continue;
                     }
@@ -187,17 +189,42 @@ fn dispatch(
                 let expected = pinned.or_else(|| expect.clone());
                 match ops::resolve(&root, id) {
                     Ok(mut resolved) => {
-                        if index > 0 {
+                        let line = stamp_line(&resolved.stamp(), expected.as_deref(), stamp);
+                        if let Some(slug) = anchor {
+                            let extracted = crate::section::extract(
+                                &resolved.note.body,
+                                &resolved.final_id,
+                                slug,
+                            )
+                            .map(|(sec, _)| (sec.slug, sec.slice.to_string()));
+                            match extracted {
+                                Ok((matched_slug, slice)) => {
+                                    resolved.note.body = slice;
+                                    resolved.final_id =
+                                        format!("{}#{matched_slug}", resolved.final_id);
+                                }
+                                Err(error) => {
+                                    err.push_str(&format!("{prog_name}: {error}\n"));
+                                    failed = true;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let is_log =
+                                resolved.note.get_str("kind") == Some(crate::grammar::LOG_KIND);
+                            if let (Some(n), true) = (last, is_log) {
+                                let (tail, total) =
+                                    crate::log::last_sections(&resolved.note.body, n);
+                                resolved.note.body = format!(
+                                    "(last {} of {total} sections)\n{tail}\n",
+                                    n.min(total)
+                                );
+                            }
+                        }
+                        if printed > 0 {
                             out.push('\n');
                         }
-                        let line = stamp_line(&resolved.stamp(), expected.as_deref(), stamp);
-                        let is_log =
-                            resolved.note.get_str("kind") == Some(crate::grammar::LOG_KIND);
-                        if let (Some(n), true) = (last, is_log) {
-                            let (tail, total) = crate::log::last_sections(&resolved.note.body, n);
-                            resolved.note.body =
-                                format!("(last {} of {total} sections)\n{tail}\n", n.min(total));
-                        }
+                        printed += 1;
                         out.push_str(&ops::format_get(&resolved, line.as_deref()));
                     }
                     Err(error) => {
@@ -208,9 +235,18 @@ fn dispatch(
             }
             Ok(if failed { 1 } else { 0 })
         }
-        Command::Supersede { old, new } => {
+        Command::Supersede {
+            old,
+            new,
+            sig,
+            signers,
+            namespace,
+        } => {
             let root = store::find_root()?;
-            let (old, new) = ops::supersede_note(&root, &old, &new)?;
+            let unlock = parse_unlock(sig, signers, namespace)?;
+            let unlock_ref = unlock.as_ref().map(OwnedUnlock::as_ref);
+            let (old, new, _) =
+                ops::supersede_note_with_unlock(&root, &old, &new, unlock_ref.as_ref())?;
             out.push_str(&format!("{old} -> {new}\n"));
             Ok(0)
         }
@@ -240,18 +276,96 @@ fn dispatch(
             }
             Ok(if errors.is_empty() { 0 } else { 1 })
         }
-        Command::Append { id, heading, body } => {
+        Command::Append {
+            id,
+            heading,
+            body,
+            sig,
+            signers,
+            namespace,
+        } => {
             let body = match body {
                 Some(body) => body,
                 None if stdin_is_tty => String::new(),
                 None => stdin.to_string(),
             };
             let root = store::find_root()?;
-            let done = crate::log::append(&root, &id, &heading, &body)?;
+            let unlock = parse_unlock(sig, signers, namespace)?;
+            let unlock_ref = unlock.as_ref().map(OwnedUnlock::as_ref);
+            let done =
+                crate::log::append_with_unlock(&root, &id, &heading, &body, unlock_ref.as_ref())?;
             out.push_str(&format!(
                 "{id}: ## {} ({} sections)\n",
                 done.heading, done.sections
             ));
+            Ok(0)
+        }
+        Command::Edit {
+            id,
+            author,
+            summary,
+            body,
+            tags,
+            sig,
+            signers,
+            namespace,
+        } => {
+            let body = match body {
+                Some(val) if val == "-" => Some(stdin.to_string()),
+                Some(val) => Some(val),
+                None if !stdin_is_tty && !stdin.is_empty() => Some(stdin.to_string()),
+                None => None,
+            };
+            let tags = tags.map(|csv| {
+                if csv.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    csv.split(',')
+                        .map(str::trim)
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                }
+            });
+            let unlock = parse_unlock(sig, signers, namespace)?;
+            let unlock_ref = unlock.as_ref().map(OwnedUnlock::as_ref);
+            let root = store::find_root()?;
+            let change = ops::NoteEdit {
+                summary,
+                body,
+                tags,
+            };
+            let (updated, _) =
+                ops::edit_note_with_unlock(&root, &id, &author, change, unlock_ref.as_ref())?;
+            out.push_str(&format!("{id} (updated {updated})\n"));
+            Ok(0)
+        }
+        Command::Search {
+            query,
+            scope,
+            kind,
+            tag,
+            all,
+            limit,
+            json,
+        } => {
+            let root = store::find_root()?;
+            let sq = crate::search::SearchQuery {
+                query: query.clone(),
+                scope,
+                kind,
+                tag,
+                include_superseded: all,
+                limit,
+            };
+            let result = crate::search::search_notes(&root, &sq)?;
+            if json {
+                let value = crate::search::format_json(&query, &result);
+                out.push_str(&crate::json::write_compact(&value));
+                out.push('\n');
+            } else {
+                out.push_str(&crate::search::format_text(&result));
+            }
             Ok(0)
         }
         Command::Ready { json } => {
@@ -306,6 +420,41 @@ fn root_for_write(err: &mut String, prog_name: &str) -> Result<std::path::PathBu
     Ok(root)
 }
 
+struct OwnedUnlock {
+    sig: std::path::PathBuf,
+    signers: std::path::PathBuf,
+    namespace: String,
+}
+
+impl OwnedUnlock {
+    fn as_ref(&self) -> crate::sig::Unlock<'_> {
+        crate::sig::Unlock {
+            sig: &self.sig,
+            signers: &self.signers,
+            namespace: &self.namespace,
+        }
+    }
+}
+
+fn parse_unlock(
+    sig: Option<String>,
+    signers: Option<String>,
+    namespace: Option<String>,
+) -> Result<Option<OwnedUnlock>, NoteError> {
+    match (sig, signers) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(NoteError::new("--sig requires --signers <allowed_signers>")),
+        (None, Some(_)) => Err(NoteError::new("--signers requires --sig <file.sig>")),
+        (Some(sig), Some(signers)) => Ok(Some(OwnedUnlock {
+            sig: std::path::PathBuf::from(sig),
+            signers: std::path::PathBuf::from(signers),
+            namespace: namespace
+                .filter(|ns| !ns.trim().is_empty())
+                .unwrap_or_else(|| crate::sig::DEFAULT_NAMESPACE.to_string()),
+        })),
+    }
+}
+
 pub fn main_from_env(args: &[String], prog_name: &str) -> i32 {
     let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let mut stdin = String::new();
@@ -315,6 +464,10 @@ pub fn main_from_env(args: &[String], prog_name: &str) -> i32 {
         }) => file == "-",
         Parsed::Run(Command::New { body: None, .. }) => true,
         Parsed::Run(Command::Append { body: None, .. }) => true,
+        Parsed::Run(Command::Edit { body: None, .. }) => true,
+        Parsed::Run(Command::Edit {
+            body: Some(val), ..
+        }) => val == "-",
         _ => false,
     };
     if needs_stdin && !stdin_is_tty {

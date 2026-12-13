@@ -678,6 +678,8 @@ fn check_flags_each_lint_problem() {
     }
     let scratch = Scratch::new();
     scratch.init();
+    let edge_body = format!("{}\n", "word ".repeat(10).trim_end()).repeat(30);
+    let long_body = format!("{edge_body}word\n");
     assert_eq!(
         run(&[
             "new",
@@ -687,7 +689,7 @@ fn check_flags_each_lint_problem() {
             "--summary",
             "s",
             "--body",
-            &"word ".repeat(300),
+            &edge_body,
             "--author",
             "p"
         ])
@@ -703,7 +705,7 @@ fn check_flags_each_lint_problem() {
             "--summary",
             "s",
             "--body",
-            &"word ".repeat(301),
+            &long_body,
             "--author",
             "p"
         ])

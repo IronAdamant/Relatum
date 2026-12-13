@@ -24,6 +24,10 @@ pub const KNOWN_KEYS: &[&str] = &[
     "superseded_by",
     "source",
     "source_stamp",
+    "use_for",
+    "do_not_use_for",
+    "route_to",
+    "immutable",
 ];
 /// Longest summary, in characters. Raised from 100 in 1.4.0.
 pub const SUMMARY_MAX: usize = 200;

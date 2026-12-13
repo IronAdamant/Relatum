@@ -353,6 +353,27 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 if let Some(stamp) = row.stamp {
                     pairs.push(("stamp", json::s(&stamp)));
                 }
+                if let Some(use_for) = row.use_for {
+                    pairs.push((
+                        "use_for",
+                        json::arr(use_for.iter().map(|s| json::s(s)).collect()),
+                    ));
+                }
+                if let Some(do_not) = row.do_not_use_for {
+                    pairs.push((
+                        "do_not_use_for",
+                        json::arr(do_not.iter().map(|s| json::s(s)).collect()),
+                    ));
+                }
+                if let Some(route_to) = row.route_to {
+                    pairs.push((
+                        "route_to",
+                        json::arr(route_to.iter().map(|s| json::s(s)).collect()),
+                    ));
+                }
+                if row.immutable {
+                    pairs.push(("immutable", json::bool_val(true)));
+                }
                 json::obj(pairs)
             })
             .collect();
@@ -397,13 +418,14 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         let mut found = Vec::new();
         let mut errors = Vec::new();
         for requested in &ids {
-            let (id, pinned) = stamp::split_pinned(requested);
+            let (id_and_anchor, pinned) = stamp::split_pinned(requested);
+            let (id, anchor) = crate::section::split_anchor(id_and_anchor);
             let pinned = match pinned.map(stamp::parse_expect).transpose() {
                 Ok(pinned) => pinned,
                 Err(err) => {
                     errors.push(json::obj(vec![
                         ("id", json::s(requested)),
-                        ("error", json::s(&format!("{id}@...: {err}"))),
+                        ("error", json::s(&format!("{id_and_anchor}@...: {err}"))),
                     ]));
                     continue;
                 }
@@ -418,21 +440,44 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 (pinned, given) => pinned.or(given),
             };
             match ops::resolve(&root, id) {
-                Ok(resolved) => found.push((id.to_string(), resolved, expected)),
+                Ok(resolved) => match anchor {
+                    Some(slug) => {
+                        let extracted =
+                            crate::section::extract(&resolved.note.body, &resolved.final_id, slug)
+                                .map(|(sec, all_slugs)| {
+                                    (sec.slug, sec.slice.to_string(), all_slugs)
+                                });
+                        match extracted {
+                            Ok(hit) => found.push((
+                                id_and_anchor.to_string(),
+                                resolved,
+                                expected,
+                                Some(hit),
+                            )),
+                            Err(err) => errors.push(json::obj(vec![
+                                ("id", json::s(id_and_anchor)),
+                                ("error", json::s(&err.message)),
+                            ])),
+                        }
+                    }
+                    None => found.push((id.to_string(), resolved, expected, None)),
+                },
                 Err(err) => errors.push(json::obj(vec![
-                    ("id", json::s(id)),
+                    ("id", json::s(id_and_anchor)),
                     ("error", json::s(&agent_message(err, surface))),
                 ])),
             }
         }
         let mut notes: Vec<Value> = found
             .iter()
-            .map(|(id, resolved, expected)| fetched(id, resolved, last, expected.as_ref()))
+            .map(|(id, resolved, expected, section_hit)| {
+                fetched(id, resolved, last, expected.as_ref(), section_hit.as_ref())
+            })
             .collect();
         if history && !found.is_empty() {
             let live: Vec<&str> = found
                 .iter()
-                .map(|(_, resolved, _)| resolved.final_id.as_str())
+                .map(|(_, resolved, _, _)| resolved.final_id.as_str())
                 .collect();
             let replaced = ops::replaced_notes(&root, &live).map_err(|err| note(err, surface))?;
             for (fetched, replaced) in notes.iter_mut().zip(replaced) {
@@ -690,10 +735,13 @@ fn fetched(
     resolved: &ops::Resolved,
     last: Option<usize>,
     expected: Option<&crate::sigillum_core::Stamp>,
+    section_hit: Option<&(String, String, Vec<String>)>,
 ) -> Value {
     let note = &resolved.note;
     let is_log = note.get_str("kind") == Some(grammar::LOG_KIND);
-    let (body, sections) = if is_log {
+    let (body, log_sections) = if let Some((_, slice, _)) = section_hit {
+        (slice.clone(), 0)
+    } else if is_log {
         let total = crate::log::section_starts(&note.body).len();
         match last {
             Some(n) => crate::log::last_sections(&note.body, n),
@@ -717,9 +765,15 @@ fn fetched(
             json::arr(resolved.chain.iter().map(|id| json::s(id)).collect()),
         ),
     ];
-    if is_log {
+    if let Some((slug, _, all_slugs)) = section_hit {
+        pairs.push(("section", json::s(slug)));
+        pairs.push((
+            "sections",
+            json::arr(all_slugs.iter().map(|s| json::s(s)).collect()),
+        ));
+    } else if is_log {
         // How many sections the log has; body holds the last `last` of them.
-        pairs.push(("sections", Value::Number(sections.to_string())));
+        pairs.push(("sections", Value::Number(log_sections.to_string())));
     }
     if let Some(author) = note.get_str("author") {
         if !author.is_empty() {
@@ -733,6 +787,27 @@ fn fetched(
                 json::arr(tags.iter().map(|tag| json::s(tag)).collect()),
             ));
         }
+    }
+    if let Some(use_for) = note.list_field("use_for") {
+        pairs.push((
+            "use_for",
+            json::arr(use_for.iter().map(|s| json::s(s)).collect()),
+        ));
+    }
+    if let Some(do_not) = note.list_field("do_not_use_for") {
+        pairs.push((
+            "do_not_use_for",
+            json::arr(do_not.iter().map(|s| json::s(s)).collect()),
+        ));
+    }
+    if let Some(route_to) = note.list_field("route_to") {
+        pairs.push((
+            "route_to",
+            json::arr(route_to.iter().map(|s| json::s(s)).collect()),
+        ));
+    }
+    if note.is_immutable() {
+        pairs.push(("immutable", json::bool_val(true)));
     }
     let stamp = resolved.stamp();
     if let Some(expected) = expected {
@@ -808,7 +883,7 @@ fn tool_root(surface: &Surface) -> Result<PathBuf, InvokeErr> {
 /// "no such scope", so a child listing its own fresh scope knows what to do.
 fn check_scope(root: &Path, scope: &str, _surface: &Surface) -> Result<(), InvokeErr> {
     let scope = scope.trim_matches('/');
-    if store::scope_dir(root, scope).is_dir() {
+    if store::scope_exists(root, scope) {
         let parts: Vec<&str> = scope.split('/').collect();
         if let Some(why) = crate::exclude::Filter::load(root).why_excluded(root, &parts, true) {
             return Err(InvokeErr::Note(format!(

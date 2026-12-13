@@ -5,7 +5,7 @@ use crate::pystr::py_repr;
 
 pub const COMMANDS: &[&str] = &["init", "new", "ls", "get", "supersede", "check"];
 /// Commands added after the six original ones.
-pub const EXTRA_COMMANDS: &[&str] = &["mcp", "append", "ready"];
+pub const EXTRA_COMMANDS: &[&str] = &["mcp", "append", "ready", "edit", "search"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -50,6 +50,9 @@ pub enum Command {
     Supersede {
         old: String,
         new: String,
+        sig: Option<String>,
+        signers: Option<String>,
+        namespace: Option<String>,
     },
     Check {
         summary: bool,
@@ -60,6 +63,30 @@ pub enum Command {
         id: String,
         heading: String,
         body: Option<String>,
+        sig: Option<String>,
+        signers: Option<String>,
+        namespace: Option<String>,
+    },
+    /// Edit a live note in place (CLI parity with `relatum_edit`).
+    Edit {
+        id: String,
+        author: String,
+        summary: Option<String>,
+        body: Option<String>,
+        tags: Option<String>,
+        sig: Option<String>,
+        signers: Option<String>,
+        namespace: Option<String>,
+    },
+    /// Search notes by text across ids, summaries, tags, routing keys, and bodies.
+    Search {
+        query: String,
+        scope: String,
+        kind: Option<String>,
+        tag: Option<String>,
+        all: bool,
+        limit: Option<usize>,
+        json: bool,
     },
     /// One line: can the store be used (C1 readiness).
     Ready {
@@ -253,9 +280,14 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
                 missing.push("ids".to_string());
             }
         }
-        "append" => {
+        "append" | "edit" => {
             if positionals.is_empty() {
                 missing.push("id".to_string());
+            }
+        }
+        "search" => {
+            if positionals.is_empty() {
+                missing.push("query".to_string());
             }
         }
         "supersede" => {
@@ -283,8 +315,8 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
 
     let max_pos = match cmd {
         "init" | "ls" => 1,
-        "new" | "append" => 1,
-        "get" => usize::MAX,
+        "new" | "append" | "edit" => 1,
+        "get" | "search" => usize::MAX,
         "supersede" => 2,
         _ => 0,
     };
@@ -369,6 +401,39 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
             id: positionals.remove(0),
             heading: opt("--heading").unwrap_or_default(),
             body: opt("--body"),
+            sig: opt("--sig"),
+            signers: opt("--signers"),
+            namespace: opt("--namespace"),
+        },
+        "edit" => Command::Edit {
+            id: positionals.remove(0),
+            author: opt("--author").unwrap_or_default(),
+            summary: opt("--summary"),
+            body: opt("--body"),
+            tags: opt("--tags"),
+            sig: opt("--sig"),
+            signers: opt("--signers"),
+            namespace: opt("--namespace"),
+        },
+        "search" => Command::Search {
+            query: positionals.join(" "),
+            scope: opt("--scope").unwrap_or_default(),
+            kind: opt("--kind"),
+            tag: opt("--tag"),
+            all: opt("--all").is_some(),
+            limit: match opt("--limit") {
+                None => None,
+                Some(text) => match text.trim().parse::<i64>() {
+                    Ok(n) => Some(usize::try_from(n).unwrap_or(0)),
+                    Err(_) => {
+                        return Err(ChildFail::Message(format!(
+                            "argument --limit: invalid int value: {}",
+                            py_repr(&text)
+                        )))
+                    }
+                },
+            },
+            json: opt("--json").is_some(),
         },
         "ready" => Command::Ready {
             json: opt("--json").is_some(),
@@ -380,6 +445,9 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
         "supersede" => Command::Supersede {
             old: positionals.remove(0),
             new: positionals.remove(0),
+            sig: opt("--sig"),
+            signers: opt("--signers"),
+            namespace: opt("--namespace"),
         },
         _ => Command::Mcp,
     })
@@ -498,6 +566,107 @@ fn flags_for(cmd: &str) -> Vec<Flag> {
             },
             Flag {
                 name: "--body",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--sig",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--signers",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--namespace",
+                takes: true,
+                required: false,
+            },
+        ],
+        "edit" => vec![
+            Flag {
+                name: "--author",
+                takes: true,
+                required: true,
+            },
+            Flag {
+                name: "--summary",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--body",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--tags",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--sig",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--signers",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--namespace",
+                takes: true,
+                required: false,
+            },
+        ],
+        "search" => vec![
+            Flag {
+                name: "--scope",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--kind",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--tag",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--all",
+                takes: false,
+                required: false,
+            },
+            Flag {
+                name: "--limit",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--json",
+                takes: false,
+                required: false,
+            },
+        ],
+        "supersede" => vec![
+            Flag {
+                name: "--sig",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--signers",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--namespace",
                 takes: true,
                 required: false,
             },

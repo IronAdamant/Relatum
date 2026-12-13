@@ -1,0 +1,13 @@
+search notes by text across ids, summaries, tags, routing keys, and bodies
+
+positional arguments:
+  query
+
+options:
+  -h, --help     show this help message and exit
+  --scope SCOPE  limit search to one scope folder
+  --kind KIND    filter by note kind
+  --tag TAG      filter by tag slug
+  --all          include superseded notes
+  --limit N      return at most N matches
+  --json         emit compact JSON

@@ -61,6 +61,17 @@ pub struct Appended {
 /// `## YYYY-MM-DD HH:MMZ <heading>` (UTC). Concurrent appends are
 /// serialised with a lock file beside the note; each write is atomic.
 pub fn append(root: &Path, note_id: &str, heading: &str, body: &str) -> NoteResult<Appended> {
+    append_with_unlock(root, note_id, heading, body, None)
+}
+
+/// `append` with optional CLI detached-signature unlock for `immutable: true` notes.
+pub fn append_with_unlock(
+    root: &Path,
+    note_id: &str,
+    heading: &str,
+    body: &str,
+    unlock: Option<&crate::sig::Unlock<'_>>,
+) -> NoteResult<Appended> {
     let heading = heading.trim().trim_start_matches('#').trim();
     if heading.is_empty() {
         return Err(NoteError::new(
@@ -90,9 +101,10 @@ pub fn append(root: &Path, note_id: &str, heading: &str, body: &str) -> NoteResu
             "body line {number} starts with `## `, which would start a new section; use ### for headings inside a section"
         )));
     }
-    let path = store::note_path(root, note_id)?;
+    let (_, path) = store::resolve_read_path(root, note_id)?;
     let _lock = Lock::take(&path)?;
     let mut note = busy_retry(|| store::load(root, note_id))?;
+    crate::sig::check_immutable_write(note_id, &path, note.is_immutable(), unlock)?;
     if note.get_str("status") == Some("superseded") {
         let next = note.get_str("superseded_by").unwrap_or("?");
         return Err(NoteError::new(format!(

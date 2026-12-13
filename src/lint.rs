@@ -85,6 +85,7 @@ pub fn lint(root: &Path, scope: &str) -> NoteResult<Lint> {
     let texts = meta::read_note_texts(&paths);
     let mut damaged = 0;
     let mut loads = Vec::new();
+    let mut loaded_notes = Vec::new();
     for (entry, text) in found.iter().zip(texts) {
         let id = &entry.id;
         let mut push = |severity, class: &str, message: String| {
@@ -102,11 +103,21 @@ pub fn lint(root: &Path, scope: &str) -> NoteResult<Lint> {
                 if broken {
                     damaged += 1;
                 }
-                !broken
+                let parsed = meta::parse(&text);
+                let loads_ok = !broken
                     && grammar::valid_id(id)
-                    && meta::parse(&text)
+                    && parsed
                         .get_str("kind")
-                        .is_some_and(|kind| KINDS.contains(&kind))
+                        .is_some_and(|kind| KINDS.contains(&kind));
+                if !broken {
+                    loaded_notes.push(crate::lint_rules::LoadedNote {
+                        id: id.clone(),
+                        path: entry.path.clone(),
+                        text,
+                        note: parsed,
+                    });
+                }
+                loads_ok
             }
             Err(err) => {
                 if !grammar::valid_id(id) {
@@ -119,6 +130,7 @@ pub fn lint(root: &Path, scope: &str) -> NoteResult<Lint> {
         };
         loads.push((id.clone(), ok));
     }
+    crate::lint_rules::check_store_rules(root, scope, &loaded_notes, &mut issues);
     Ok(Lint {
         notes: found.len(),
         damaged,
@@ -267,6 +279,7 @@ pub fn note_issues(
             format!("body is {words} words; consider splitting (budget {WORD_BUDGET})"),
         );
     }
+    crate::lint_rules::check_note_fields_and_body(&note, text, push);
 }
 
 /// What to do about one class of problem, in an agent's words. `tool`
@@ -316,6 +329,18 @@ pub fn fix_for(class: &str, count: usize, tool: &dyn Fn(&str) -> Option<String>)
         "missing updated" => format!("{n} {has} no updated date: add updated: YYYY-MM-DD"),
         "title as summary" => format!("{n} use title for the summary: rename the key to summary"),
         "ignore file line" => "fix or remove these .relatumignore lines (folder/, *, no !)".to_string(),
+        "bad immutable" => format!("{n} {has} an invalid immutable value: set immutable: true or immutable: false"),
+        "bad use_for" => format!("{n} {has} an empty use_for value: list trigger phrases or remove the key"),
+        "bad do_not_use_for" => format!("{n} {has} an empty do_not_use_for value: list negative triggers or remove the key"),
+        "bad route_to" => format!("{n} {has} an empty route_to value: name a target note id or remove the key"),
+        "broken section link" => format!("{n} {has} a broken <id>#<slug> reference: fix the note id or H2 heading slug"),
+        "thin section" => format!("{n} {has} thin H2 playbook sections (< 25 lines): merge small sections into cohesive blocks"),
+        "3nf overlap" => format!("{n} duplicate _shared/ kernel text (>= 0.05 8-gram Jaccard): cite _shared/<id>#<slug> instead"),
+        "mega-line" => format!("{n} {has} prose lines over 400 characters: wrap long lines outside tables and code fences"),
+        "fixed rule budget" => "trim active _shared/ kernel notes or raise max_fixed_rule_bytes in .budget".to_string(),
+        "budget file line" => "fix or remove invalid lines in .budget (use an integer or max_fixed_rule_bytes: <bytes>)".to_string(),
+        "glossary term" => format!("{n} use retired terms banned in .glossary: replace them with the canonical term"),
+        "immutable signature" => format!("{n} {has} an immutable .sig sidecar that failed verification: re-sign with a trusted human key in allowed_signers"),
         _ => format!("{n}: see the examples"),
     }
 }

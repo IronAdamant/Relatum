@@ -66,6 +66,33 @@ impl Note {
             self.fields.push((key.to_string(), value));
         }
     }
+
+    /// Return a routing/list frontmatter field (`use_for`, `do_not_use_for`,
+    /// `route_to`) normalized as a non-empty list of strings, accepting either
+    /// an inline list `[a, b]` or a single non-empty scalar string.
+    pub fn list_field(&self, key: &str) -> Option<Vec<String>> {
+        match self.get(key) {
+            Some(MetaVal::List(items)) => {
+                let clean: Vec<String> = items
+                    .iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (!clean.is_empty()).then_some(clean)
+            }
+            Some(MetaVal::Str(text)) => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| vec![trimmed.to_string()])
+            }
+            None => None,
+        }
+    }
+
+    /// Whether the note sets `immutable: true` (anti-self-edit kernel lock).
+    pub fn is_immutable(&self) -> bool {
+        self.get_str("immutable")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    }
 }
 
 pub fn read_note_text(path: &Path) -> NoteResult<String> {

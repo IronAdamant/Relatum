@@ -1,0 +1,15 @@
+edit a live note in place (only its author may edit it); immutable notes
+require --sig and --signers verified against a trusted human key
+
+positional arguments:
+  id
+
+options:
+  -h, --help             show this help message and exit
+  --author AUTHOR        who is editing (must match the note's author)
+  --summary SUMMARY      new one-line summary (at most 200 characters)
+  --body BODY            new body (replaces the whole body; - reads stdin)
+  --tags TAGS            comma-separated tag slugs (empty string clears tags)
+  --sig SIG              detached OpenSSH signature unlocking an immutable note
+  --signers SIGNERS      OpenSSH allowed_signers file for --sig verification
+  --namespace NAMESPACE  signing namespace for --sig (default: sigillum)

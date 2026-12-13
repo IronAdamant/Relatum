@@ -23,7 +23,7 @@ const BLOCK: &str = "agent-tools";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
     Env,
-    File,
+    File(&'static str),
 }
 
 /// Why a tool is off, for the error a call to it returns.
@@ -208,7 +208,8 @@ impl Surface {
         let (_, why) = self.off.iter().find(|(tool, _)| *tool == suffix)?;
         let name = prog::tool(suffix);
         let group = group_of(suffix);
-        let file_line = |key: &str| format!("AGENTS.md ({BLOCK} line \"{}: {key}\")", prog::NAME);
+        let file_line =
+            |doc: &str, key: &str| format!("{doc} ({BLOCK} line \"{}: {key}\")", prog::NAME);
         Some(match why {
             Off::NotAllowed(Source::Env) => format!(
                 "tool \"{name}\" is disabled (group \"{group}\") by {}; add \"{group}\" to it to enable",
@@ -218,13 +219,13 @@ impl Surface {
                 "tool \"{name}\" is disabled (group \"{group}\") by {}; remove \"{label}\" from it to enable",
                 disable_var()
             ),
-            Off::NotAllowed(Source::File) => format!(
+            Off::NotAllowed(Source::File(doc)) => format!(
                 "tool \"{name}\" is disabled (group \"{group}\") by {}; add \"{group}\" to that line to enable",
-                file_line("tools")
+                file_line(doc, "tools")
             ),
-            Off::Disabled(label, Source::File) => format!(
+            Off::Disabled(label, Source::File(doc)) => format!(
                 "tool \"{name}\" is disabled (group \"{group}\") by {}; remove \"{label}\" from that line to enable",
-                file_line("disable")
+                file_line(doc, "disable")
             ),
         })
     }
@@ -282,9 +283,14 @@ pub struct FileRules {
     pub warnings: Vec<String>,
 }
 
-/// Read this tool's lines from AGENTS.md text. Errors never fail: the line
-/// is ignored and a warning is kept for the initialize instructions.
+/// Read this tool's lines from AGENTS.md (or GEMINI.md) text. Errors never
+/// fail: the line is ignored and a warning is kept for the initialize
+/// instructions.
 pub fn parse_agents_md(text: &str) -> FileRules {
+    parse_config_md(text, "AGENTS.md")
+}
+
+fn parse_config_md(text: &str, doc_name: &str) -> FileRules {
     let mut rules = FileRules::default();
     let Some(block) = agent_tools_block(text) else {
         return rules;
@@ -292,7 +298,7 @@ pub fn parse_agents_md(text: &str) -> FileRules {
     let tool = prog::NAME;
     let warn = |what: String| {
         format!(
-            "AGENTS.md {BLOCK}: {what} for {tool}; groups: {}",
+            "{doc_name} {BLOCK}: {what} for {tool}; groups: {}",
             group_names()
         )
     };
@@ -465,9 +471,10 @@ impl Groups {
     }
 
     fn reload(&mut self, stamp: Option<Stamp>) {
+        let doc_name = stamp_doc_name(stamp.as_ref());
         self.file = match &stamp {
             Some(stamp) => std::fs::read(&stamp.path)
-                .map(|data| parse_agents_md(&String::from_utf8_lossy(&data)))
+                .map(|data| parse_config_md(&String::from_utf8_lossy(&data), doc_name))
                 .unwrap_or_default(),
             None => FileRules::default(),
         };
@@ -475,7 +482,7 @@ impl Groups {
         // Per key: env beats the file.
         let pick = |env: &Option<String>, file: &Option<String>| match (env, file) {
             (Some(list), _) => Some((list.clone(), Source::Env)),
-            (None, Some(list)) => Some((list.clone(), Source::File)),
+            (None, Some(list)) => Some((list.clone(), Source::File(doc_name))),
             (None, None) => None,
         };
         let tools = pick(&self.env_tools, &self.file.tools);
@@ -493,9 +500,10 @@ impl Groups {
     }
 
     /// The lines that end the initialize instructions: groups on and off,
-    /// how to change them, and any AGENTS.md warnings.
+    /// how to change them, and any AGENTS.md / GEMINI.md warnings.
     /// Empty when nothing is configured (no env switch and no line for this
-    /// tool in an AGENTS.md block), so the default instructions stay as they were.
+    /// tool in an AGENTS.md / GEMINI.md block), so the default instructions
+    /// stay as they were.
     pub fn instructions_tail(&self) -> String {
         let configured = self.env_tools.is_some()
             || self.env_disable.is_some()
@@ -503,10 +511,11 @@ impl Groups {
         if !configured {
             return String::new();
         }
+        let doc_name = stamp_doc_name(self.stamp.as_ref());
         let (on, off) = self.surface.on_off();
         let mut out = format!(
             "Tool groups on: {on}. Off: {off}. To change them, add a line such as \
-             \"{name}: disable lint\" to an {BLOCK} block in AGENTS.md",
+             \"{name}: disable lint\" to an {BLOCK} block in {doc_name}",
             name = prog::NAME
         );
         if self.env_tools.is_some() || self.env_disable.is_some() {
@@ -537,13 +546,27 @@ fn project_root() -> Option<(PathBuf, bool)> {
     }
 }
 
+fn stamp_doc_name(stamp: Option<&Stamp>) -> &'static str {
+    match stamp
+        .and_then(|s| s.path.file_name())
+        .and_then(|n| n.to_str())
+    {
+        Some("GEMINI.md") => "GEMINI.md",
+        _ => "AGENTS.md",
+    }
+}
+
 fn stamp_at(root: &Path) -> Option<Stamp> {
     let a = root.join("AGENTS.md");
     let path = if a.is_file() {
         a
     } else {
         let g = root.join("GEMINI.md");
-        if g.is_file() { g } else { a }
+        if g.is_file() {
+            g
+        } else {
+            a
+        }
     };
     let meta = std::fs::metadata(&path).ok()?;
     meta.is_file().then(|| Stamp {

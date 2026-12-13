@@ -4,9 +4,130 @@ use crate::error::{NoteError, NoteResult};
 use crate::exclude::{self, Filter};
 use crate::grammar::{self, DIR_NAME};
 use crate::meta::{self, MetaVal, Note};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// Durable repo-tracked `_shared/` tier paired with an externalized
+/// `$SWARMNOTES_DIR` scratch store (Contract 6 §3, `IDEA-15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedTier {
+    /// Directory holding `_shared/*` markdown files (e.g. `<repo>/.swarmnotes/_shared`).
+    pub shared_dir: PathBuf,
+    /// Parent store root holding `.relatumignore`, `.glossary`, `.budget`, `allowed_signers`.
+    pub store_dir: PathBuf,
+}
+
+/// Detect an active durable `_shared/` tier distinct from `primary`.
+///
+/// Active when either:
+/// 1. `SWARMNOTES_SHARED_DIR` points to an existing directory distinct from
+///    `primary/_shared`, OR
+/// 2. `SWARMNOTES_DIR` is set and walking up from the current working directory
+///    finds a repo-tracked `.swarmnotes/_shared/` directory whose store differs
+///    from `primary`.
+///
+/// Pure read-only lookup: never creates any file or directory (`#153`).
+pub fn shared_tier(primary: &Path) -> Option<SharedTier> {
+    if let Some(env) = std::env::var_os("SWARMNOTES_SHARED_DIR") {
+        if !env.is_empty() {
+            let raw = PathBuf::from(&env);
+            if raw.is_dir() {
+                let (shared_dir, store_dir) = if raw.file_name().is_some_and(|n| n == "_shared") {
+                    let store = raw.parent().unwrap_or(&raw).to_path_buf();
+                    (raw, store)
+                } else if raw.join("_shared").is_dir() {
+                    (raw.join("_shared"), raw)
+                } else {
+                    let store = raw.parent().unwrap_or(&raw).to_path_buf();
+                    (raw, store)
+                };
+                if !same_path(&shared_dir, &primary.join("_shared")) {
+                    return Some(SharedTier {
+                        shared_dir,
+                        store_dir,
+                    });
+                }
+            }
+        }
+    }
+    let has_external = std::env::var_os("SWARMNOTES_DIR").is_some_and(|v| !v.is_empty());
+    if !has_external {
+        return None;
+    }
+    let here = std::env::current_dir().ok()?;
+    let here = canonical_dir(here);
+    let mut cursor = Some(here.as_path());
+    while let Some(dir) = cursor {
+        let store_dir = dir.join(DIR_NAME);
+        let shared_dir = store_dir.join("_shared");
+        if shared_dir.is_dir() {
+            if !same_path(&store_dir, primary) {
+                return Some(SharedTier {
+                    shared_dir,
+                    store_dir,
+                });
+            }
+            return None;
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    let a = canonical_dir(left.to_path_buf());
+    let b = canonical_dir(right.to_path_buf());
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().to_ascii_lowercase() == b.to_string_lossy().to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Config files (e.g. `.glossary`, `.budget`) visible to `root`, ordered with
+/// repo-tracked durable store first when durability split is active.
+pub fn config_files(root: &Path, filename: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(tier) = shared_tier(root) {
+        let candidate = tier.store_dir.join(filename);
+        if candidate.is_file() {
+            out.push(candidate);
+        }
+    }
+    let primary = root.join(filename);
+    if primary.is_file() && !out.iter().any(|p| same_path(p, &primary)) {
+        out.push(primary);
+    }
+    out
+}
+
+/// Resolve `allowed_signers` for a note at `note_path` under `root`.
+pub fn allowed_signers_for(root: &Path, note_id: &str) -> Option<PathBuf> {
+    if note_id.starts_with("_shared/") {
+        if let Some(tier) = shared_tier(root) {
+            let shared_signers = tier.store_dir.join("allowed_signers");
+            if shared_signers.is_file() {
+                return Some(shared_signers);
+            }
+        }
+    }
+    let primary = root.join("allowed_signers");
+    if primary.is_file() {
+        return Some(primary);
+    }
+    if let Some(tier) = shared_tier(root) {
+        let shared_signers = tier.store_dir.join("allowed_signers");
+        if shared_signers.is_file() {
+            return Some(shared_signers);
+        }
+    }
+    None
+}
 
 pub fn find_root() -> NoteResult<PathBuf> {
     match locate()? {
@@ -63,6 +184,53 @@ pub fn note_path(root: &Path, note_id: &str) -> NoteResult<PathBuf> {
     Ok(root.join(format!("{note_id}.md")))
 }
 
+/// Resolve `(effective_store_root, file_path)` for reading an existing note,
+/// honoring the two-tier durability split where repo-tracked `_shared/*` takes
+/// precedence over externalized `$SWARMNOTES_DIR/_shared/*`.
+pub fn resolve_read_path(root: &Path, note_id: &str) -> NoteResult<(PathBuf, PathBuf)> {
+    let primary_path = note_path(root, note_id)?;
+    if let Some(rest) = note_id.strip_prefix("_shared/") {
+        if let Some(tier) = shared_tier(root) {
+            let candidate = tier.shared_dir.join(format!("{rest}.md"));
+            if candidate.is_file() {
+                return Ok((tier.store_dir, candidate));
+            }
+        }
+    }
+    Ok((root.to_path_buf(), primary_path))
+}
+
+/// Resolve `(effective_store_root, file_path)` for creating a new note:
+/// `_shared/*` writes go to the repo-tracked `_shared/` tier when active,
+/// while task/lane scopes write to the external `$SWARMNOTES_DIR`.
+pub fn resolve_write_path(root: &Path, note_id: &str) -> NoteResult<(PathBuf, PathBuf)> {
+    let primary_path = note_path(root, note_id)?;
+    if let Some(rest) = note_id.strip_prefix("_shared/") {
+        if let Some(tier) = shared_tier(root) {
+            return Ok((tier.store_dir, tier.shared_dir.join(format!("{rest}.md"))));
+        }
+    }
+    Ok((root.to_path_buf(), primary_path))
+}
+
+/// Whether a scope directory exists in either `root` or the durable `_shared/` tier.
+pub fn scope_exists(root: &Path, scope: &str) -> bool {
+    let scope = scope.trim_matches('/');
+    if scope_dir(root, scope).is_dir() {
+        return true;
+    }
+    if scope == "_shared" || scope.starts_with("_shared/") {
+        if let Some(tier) = shared_tier(root) {
+            let sub = scope
+                .strip_prefix("_shared")
+                .unwrap_or("")
+                .trim_start_matches('/');
+            return py_join(&tier.shared_dir, sub).is_dir();
+        }
+    }
+    false
+}
+
 pub fn note_id_of(root: &Path, path: &Path) -> String {
     let rel = match path.strip_prefix(root) {
         Ok(rel) => rel.to_path_buf(),
@@ -85,11 +253,11 @@ pub fn load(root: &Path, note_id: &str) -> NoteResult<Note> {
 /// The text of a note file (as `meta::read_note_text` returns it), with the
 /// same checks and errors as `load`.
 pub fn load_text(root: &Path, note_id: &str) -> NoteResult<String> {
-    let path = note_path(root, note_id)?;
+    let (eff_root, path) = resolve_read_path(root, note_id)?;
     if !path.is_file() {
         return Err(NoteError::new(format!("no such note: {note_id}")));
     }
-    if let Some(why) = excluded_id(root, note_id) {
+    if let Some(why) = excluded_id(&eff_root, note_id) {
         return Err(NoteError::new(format!(
             "no such note: {note_id} (the file is excluded from notes: {why})"
         )));
@@ -125,8 +293,88 @@ pub struct Found {
 /// Every visible `*.md` under a scope, sorted by path. With `timed`, each
 /// entry carries its modification time and size (free from the directory
 /// listing on Windows, one lstat per file elsewhere).
+///
+/// When durability split is active (repo-tracked `.swarmnotes/_shared/` plus
+/// externalized `$SWARMNOTES_DIR`), unions both stores with repo `_shared/*`
+/// authoritative for `_shared/` IDs.
 pub fn walk_notes(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found>> {
     let scope = scope.trim_matches('/');
+    let Some(tier) = shared_tier(root) else {
+        return walk_single(root, scope, timed);
+    };
+    let wants_shared = scope.is_empty() || scope == "_shared" || scope.starts_with("_shared/");
+    if !wants_shared {
+        return walk_single(root, scope, timed);
+    }
+
+    let mut merged: BTreeMap<String, Found> = BTreeMap::new();
+    let mut found_any_dir = false;
+
+    if py_join(root, scope).is_dir() {
+        found_any_dir = true;
+        for item in walk_single(root, scope, timed)? {
+            merged.insert(item.id.clone(), item);
+        }
+    }
+
+    let shared_sub = scope
+        .strip_prefix("_shared")
+        .unwrap_or("")
+        .trim_start_matches('/');
+    let shared_base = py_join(&tier.shared_dir, shared_sub);
+    if shared_base.is_dir() {
+        found_any_dir = true;
+        let shared_items = walk_shared_tier(&tier, shared_sub, timed)?;
+        for item in shared_items {
+            // Repo-tracked `_shared/*` is authoritative over any scratch copy.
+            merged.insert(item.id.clone(), item);
+        }
+    }
+
+    if !found_any_dir {
+        return Err(NoteError::new(format!("no such scope: {scope}")));
+    }
+    Ok(merged.into_values().collect())
+}
+
+fn walk_shared_tier(tier: &SharedTier, subscope: &str, timed: bool) -> NoteResult<Vec<Found>> {
+    let base = py_join(&tier.shared_dir, subscope);
+    let filter = Filter::load(&tier.store_dir);
+    let mut rel = vec!["_shared".to_string()];
+    rel.extend(
+        subscope
+            .split(['/', '\\'])
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(str::to_string),
+    );
+    {
+        let parts: Vec<&str> = rel.iter().map(String::as_str).collect();
+        if filter.why_excluded(&tier.store_dir, &parts, true).is_some() {
+            return Ok(Vec::new());
+        }
+    }
+    let mut files = Vec::new();
+    let walk = Walk {
+        filter: &filter,
+        timed,
+    };
+    walk.dir(&base, &mut rel, &mut files)?;
+    files.sort_by(|a, b| a.0.components().cmp(b.0.components()));
+    Ok(files
+        .into_iter()
+        .map(|(path, stamp)| {
+            let sub_id = note_id_of(&tier.shared_dir, &path);
+            Found {
+                id: format!("_shared/{sub_id}"),
+                path,
+                modified: stamp.map(|(time, _)| time),
+                len: stamp.map(|(_, len)| len),
+            }
+        })
+        .collect())
+}
+
+fn walk_single(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found>> {
     let base = py_join(root, scope);
     if !base.is_dir() {
         return Err(NoteError::new(format!("no such scope: {scope}")));
@@ -256,13 +504,20 @@ fn py_join(root: &Path, scope: &str) -> PathBuf {
 }
 
 pub fn create(root: &Path, note_id: &str, note: &Note) -> NoteResult<PathBuf> {
-    let path = note_path(root, note_id)?;
-    if let Some(why) = excluded_id(root, note_id) {
+    let (eff_root, path) = resolve_write_path(root, note_id)?;
+    if let Some(why) = excluded_id(&eff_root, note_id) {
         return Err(NoteError::new(format!(
             "{note_id} would not be a note: its path is excluded ({why}). Pick an id outside the \
              excluded folders, or change {}",
             exclude::IGNORE_FILE
         )));
+    }
+    if path.is_file() {
+        if let Ok(existing_text) = meta::read_note_text(&path) {
+            if meta::parse(&existing_text).is_immutable() {
+                return Err(crate::sig::immutable_refusal(note_id));
+            }
+        }
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| NoteError::new(err.to_string()))?;
@@ -293,10 +548,11 @@ pub fn ensure_store(root: &Path) -> NoteResult<PathBuf> {
         body: DEFAULT_REPORT_FORMAT.to_string(),
         header: None,
     };
-    match create(root, "_shared/report-format", &note) {
-        Ok(_) => Ok(root.to_path_buf()),
-        Err(err) if err.message.contains("already exists") => Ok(root.to_path_buf()),
-        Err(err) => Err(err),
+    let path = note_path(root, "_shared/report-format")?;
+    match meta::create_note_file(&path, &meta::render(&note)) {
+        Ok(()) => Ok(root.to_path_buf()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(root.to_path_buf()),
+        Err(err) => Err(NoteError::new(err.to_string())),
     }
 }
 

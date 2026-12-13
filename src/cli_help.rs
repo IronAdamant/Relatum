@@ -27,6 +27,8 @@ fn tail(cmd: Option<&str>) -> &'static str {
         Some("check") => include_str!("help/check.txt"),
         Some("mcp") => include_str!("help/mcp.txt"),
         Some("append") => include_str!("help/append.txt"),
+        Some("edit") => include_str!("help/edit.txt"),
+        Some("search") => include_str!("help/search.txt"),
         Some("ready") => include_str!("help/ready.txt"),
         _ => "",
     }
@@ -88,6 +90,29 @@ fn parts(cmd: Option<&str>) -> (&'static [&'static str], &'static [&'static str]
         Some("check") => (&["[-h]"], &[]),
         Some("ready") => (&["[-h]", "[--json]"], &[]),
         Some("append") => (&["[-h]", "--heading", "HEADING", "[--body BODY]"], &["id"]),
+        Some("edit") => (
+            &[
+                "[-h]",
+                "--author",
+                "AUTHOR",
+                "[--summary SUMMARY]",
+                "[--body BODY]",
+                "[--tags TAGS]",
+            ],
+            &["id"],
+        ),
+        Some("search") => (
+            &[
+                "[-h]",
+                "[--scope SCOPE]",
+                "[--kind KIND]",
+                "[--tag TAG]",
+                "[--all]",
+                "[--limit N]",
+                "[--json]",
+            ],
+            &["query"],
+        ),
         Some("supersede") => (&["[-h]"], &["old", "new"]),
         Some("mcp") => (&["[-h]"], &[]),
         _ => (&["[-h]"], &[]),

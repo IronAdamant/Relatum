@@ -436,3 +436,62 @@ fn doc_examples_switch_nothing() {
         assert_eq!(parse_agents_md(outer), Default::default(), "{outer:?}");
     }
 }
+
+#[test]
+fn gemini_md_fallback_shapes_surface_and_precedence() {
+    let dir = project("gemini-fallback");
+    fs::write(
+        dir.join("GEMINI.md"),
+        "# Gemini\n\n```agent-tools\nrelatum: disable lint, setup\n```\n",
+    )
+    .unwrap();
+    let mut session = Session::start(&dir, &[]);
+    let init = session.initialize();
+    assert_eq!(
+        tail(&init),
+        strings(&["Tool groups on: core, revise, log. Off: lint, setup. To change them, add a line such as \"relatum: disable lint\" to an agent-tools block in GEMINI.md."])
+    );
+    assert_eq!(
+        session.tools().1,
+        strings(&["ls", "get", "new", "edit", "supersede", "append"])
+    );
+    assert!(
+        session.call_text("relatum_check").contains("GEMINI.md"),
+        "{}",
+        session.call_text("relatum_check")
+    );
+
+    // Live edit to GEMINI.md triggers tools/list_changed.
+    fs::write(
+        dir.join("GEMINI.md"),
+        "# Gemini\n\n```agent-tools\nrelatum: disable revise\n```\n",
+    )
+    .unwrap();
+    let (notes, names) = session.tools();
+    assert_eq!(notes, strings(&["notifications/tools/list_changed"]));
+    assert_eq!(
+        names,
+        strings(&["init", "ls", "get", "new", "check", "append"])
+    );
+
+    // Adding AGENTS.md takes precedence over GEMINI.md.
+    agents_md(&dir, "relatum: disable log\n");
+    let (notes, names) = session.tools();
+    assert_eq!(notes, strings(&["notifications/tools/list_changed"]));
+    assert_eq!(
+        names,
+        strings(&["init", "ls", "get", "new", "edit", "supersede", "check"])
+    );
+
+    // Removing AGENTS.md falls back cleanly to GEMINI.md again.
+    fs::remove_file(dir.join("AGENTS.md")).unwrap();
+    let (notes, names) = session.tools();
+    assert_eq!(notes, strings(&["notifications/tools/list_changed"]));
+    assert_eq!(
+        names,
+        strings(&["init", "ls", "get", "new", "check", "append"])
+    );
+
+    drop(session);
+    let _ = fs::remove_dir_all(dir);
+}

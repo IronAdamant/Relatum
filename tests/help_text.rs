@@ -89,9 +89,8 @@ fn expect(prog: &str, args: &[&str], file: &str) {
     assert_eq!(out, expected, "{file}");
 }
 
-/// The closing lines of the top-level help (Relatum 1.5.0).
-const MORE_COMMANDS: &str =
-    "\nalso: append (add a dated section to a log note),\n      ready (one line: can the store be used; --json for tools)\n";
+/// The closing lines of the top-level help (Relatum 1.8.0).
+const MORE_COMMANDS: &str = "\nalso: edit (edit a live note in place; --sig/--signers for immutable notes),\n      search (search notes by text across ids, summaries, tags, and bodies),\n      append (add a dated section to a log note),\n      ready (one line: can the store be used; --json for tools)\n";
 
 #[test]
 fn help_matches_the_recorded_text() {
