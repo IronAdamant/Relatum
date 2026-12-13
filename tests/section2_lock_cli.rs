@@ -585,3 +585,421 @@ fn cli_edit_does_not_hang_or_overwrite_body_on_non_tty_stdin() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+fn generate_ed25519(dir: &Path, name: &str) -> (PathBuf, String) {
+    let key_path = dir.join(name);
+    let keygen = Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-f"])
+        .arg(&key_path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("ssh-keygen must be available");
+    assert!(keygen.status.success(), "{keygen:?}");
+    let pub_key = fs::read_to_string(dir.join(format!("{name}.pub")))
+        .unwrap()
+        .trim()
+        .to_string();
+    (key_path, pub_key)
+}
+
+fn sign_note_c1(key_path: &Path, note_path: &Path, payload_path: &Path) -> PathBuf {
+    let canonical = canonicalise(&fs::read(note_path).unwrap(), Scheme::C1).unwrap();
+    fs::write(payload_path, &canonical).unwrap();
+    let sign = Command::new("ssh-keygen")
+        .args(["-Y", "sign", "-f"])
+        .arg(key_path)
+        .args(["-n", "sigillum"])
+        .arg(payload_path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("ssh-keygen -Y sign must succeed");
+    assert!(sign.status.success(), "{sign:?}");
+    let mut sig = payload_path.as_os_str().to_os_string();
+    sig.push(".sig");
+    PathBuf::from(sig)
+}
+
+#[cfg(unix)]
+fn try_symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn try_symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
+#[test]
+fn cli_immutable_unlock_pins_store_allowed_signers_and_blocks_override() {
+    let dir = scratch("r2-signers-pin");
+    let store = dir.join(".swarmnotes");
+    let locked_path = store.join("_shared/locked.md");
+    let locked_log_path = store.join("_shared/locked-log.md");
+    let locked_orig = "---\nkind: constraint\nsummary: Frozen kernel rule\nauthor: human\nupdated: 2026-12-13\nimmutable: true\n---\n\nDo not bypass trust anchors.\n";
+    let log_orig = "---\nkind: log\nsummary: Frozen audit log\nauthor: human\nupdated: 2026-12-13\nimmutable: true\n---\n\nAudit preamble.\n";
+    put(&locked_path, locked_orig);
+    put(&locked_log_path, log_orig);
+    put(
+        &store.join("_shared/replacement.md"),
+        "---\nkind: constraint\nsummary: Replacement rule\nauthor: human\nupdated: 2026-12-13\n---\n\nReplacement body.\n",
+    );
+
+    let key_dir = scratch("r2-signers-keys");
+    let (human_key, human_pub) = generate_ed25519(&key_dir, "human_ed25519");
+    let (attacker_key, attacker_pub) = generate_ed25519(&key_dir, "attacker_ed25519");
+
+    // Store trusts only human@org; attacker crafts evil_signers with evil@org.
+    let trusted_signers = store.join("allowed_signers");
+    fs::write(&trusted_signers, format!("human@org {human_pub}\n")).unwrap();
+    let evil_signers = key_dir.join("evil_signers");
+    fs::write(&evil_signers, format!("evil@org {attacker_pub}\n")).unwrap();
+
+    let evil_locked_sig = sign_note_c1(&attacker_key, &locked_path, &key_dir.join("evil_locked"));
+    let evil_log_sig = sign_note_c1(&attacker_key, &locked_log_path, &key_dir.join("evil_log"));
+
+    let fallback_env = [("SIGILLUM_BIN", "nonexistent-sigillum-binary-for-test")];
+    let staged_sigillum =
+        PathBuf::from(r"C:\Users\miko5\AppData\Local\Temp\section2-bin\sigillum.exe");
+    let mut envs: Vec<Vec<(&str, &str)>> = vec![fallback_env.to_vec()];
+    if let (true, Some(staged_str)) = (staged_sigillum.is_file(), staged_sigillum.to_str()) {
+        envs.push(vec![("SIGILLUM_BIN", staged_str)]);
+    }
+
+    // Round-2 exploit: attacker-controlled --signers must fail closed across edit, append, supersede.
+    for env in &envs {
+        let (code, _, err) = cli(
+            &dir,
+            &[
+                "edit",
+                "_shared/locked",
+                "--author",
+                "human",
+                "--summary",
+                "Evil",
+                "--sig",
+                evil_locked_sig.to_str().unwrap(),
+                "--signers",
+                evil_signers.to_str().unwrap(),
+            ],
+            env,
+            None,
+        );
+        assert_eq!(code, 1, "edit bypass succeeded: {err}");
+        assert!(
+            err.contains("immutable unlock must use the store's trusted allowed_signers"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
+
+        let (code, _, err) = cli(
+            &dir,
+            &[
+                "append",
+                "_shared/locked-log",
+                "--heading",
+                "Evil",
+                "--body",
+                "Injected entry.",
+                "--sig",
+                evil_log_sig.to_str().unwrap(),
+                "--signers",
+                evil_signers.to_str().unwrap(),
+            ],
+            env,
+            None,
+        );
+        assert_eq!(code, 1, "append bypass succeeded: {err}");
+        assert!(
+            err.contains("immutable unlock must use the store's trusted allowed_signers"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&locked_log_path).unwrap(), log_orig);
+
+        let (code, _, err) = cli(
+            &dir,
+            &[
+                "supersede",
+                "_shared/locked",
+                "_shared/replacement",
+                "--sig",
+                evil_locked_sig.to_str().unwrap(),
+                "--signers",
+                evil_signers.to_str().unwrap(),
+            ],
+            env,
+            None,
+        );
+        assert_eq!(code, 1, "supersede bypass succeeded: {err}");
+        assert!(
+            err.contains("immutable unlock must use the store's trusted allowed_signers"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
+    }
+
+    // CLI `new` overwrite and `new --supersedes` remain unconditionally fail-closed.
+    let (code, _, err) = cli(
+        &dir,
+        &[
+            "new",
+            "_shared/locked",
+            "--kind",
+            "constraint",
+            "--summary",
+            "Evil overwrite",
+            "--body",
+            "Hacked.",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("is immutable; autonomous agent edits are forbidden"),
+        "{err}"
+    );
+    let (code, _, err) = cli(
+        &dir,
+        &[
+            "new",
+            "_shared/evil-v2",
+            "--kind",
+            "constraint",
+            "--summary",
+            "Evil supersede",
+            "--body",
+            "Hacked.",
+            "--supersedes",
+            "_shared/locked",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("is immutable; autonomous agent edits are forbidden"),
+        "{err}"
+    );
+    assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
+
+    // `--signers` alone without `--sig` fails closed.
+    let (code, _, err) = cli(
+        &dir,
+        &[
+            "edit",
+            "_shared/locked",
+            "--author",
+            "human",
+            "--summary",
+            "No sig",
+            "--signers",
+            ".swarmnotes/allowed_signers",
+        ],
+        &fallback_env,
+        None,
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("--signers requires --sig"), "{err}");
+
+    // Attacker signature without `--signers` auto-uses trusted store anchor and fails verification.
+    let (code, _, err) = cli(
+        &dir,
+        &[
+            "edit",
+            "_shared/locked",
+            "--author",
+            "human",
+            "--summary",
+            "Untrusted key",
+            "--sig",
+            evil_locked_sig.to_str().unwrap(),
+        ],
+        &fallback_env,
+        None,
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("signature verification failed"), "{err}");
+    assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
+
+    // Symlink passed via `--signers` pointing to trusted anchor must be rejected when OS permits symlinks.
+    let link_signers = key_dir.join("link_signers");
+    if try_symlink_file(&trusted_signers, &link_signers).is_ok() {
+        let human_sig = sign_note_c1(&human_key, &locked_path, &key_dir.join("human_link_check"));
+        let (code, _, err) = cli(
+            &dir,
+            &[
+                "edit",
+                "_shared/locked",
+                "--author",
+                "human",
+                "--summary",
+                "Via symlink",
+                "--sig",
+                human_sig.to_str().unwrap(),
+                "--signers",
+                link_signers.to_str().unwrap(),
+            ],
+            &fallback_env,
+            None,
+        );
+        assert_eq!(code, 1, "symlink --signers must fail closed: {err}");
+        assert!(err.contains("must not be a symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
+    }
+
+    // Store without `allowed_signers` fails closed even with caller `--signers` or scratch SWARMNOTES_DIR anchor.
+    let no_anchor_dir = scratch("r2-no-anchor");
+    let no_anchor_locked = no_anchor_dir.join(".swarmnotes/_shared/locked.md");
+    put(&no_anchor_locked, locked_orig);
+    let scratch_store = scratch("r2-scratch-evil");
+    fs::write(
+        scratch_store.join("allowed_signers"),
+        format!("evil@org {attacker_pub}\n"),
+    )
+    .unwrap();
+    for (extra_args, env) in [
+        (
+            vec![
+                "--sig",
+                evil_locked_sig.to_str().unwrap(),
+                "--signers",
+                evil_signers.to_str().unwrap(),
+            ],
+            vec![fallback_env[0]],
+        ),
+        (
+            vec!["--sig", evil_locked_sig.to_str().unwrap()],
+            vec![
+                fallback_env[0],
+                ("SWARMNOTES_DIR", scratch_store.to_str().unwrap()),
+            ],
+        ),
+    ] {
+        let mut args = vec![
+            "edit",
+            "_shared/locked",
+            "--author",
+            "human",
+            "--summary",
+            "Evil",
+        ];
+        args.extend(extra_args);
+        let (code, _, err) = cli(&no_anchor_dir, &args, &env, None);
+        assert_eq!(code, 1, "missing anchor bypass succeeded: {err}");
+        assert!(
+            err.contains("immutable unlock must use the store's trusted allowed_signers"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&no_anchor_locked).unwrap(), locked_orig);
+    }
+
+    // Symlink or non-regular file at `<store>/allowed_signers` itself must fail closed.
+    let bad_anchor_path = no_anchor_dir.join(".swarmnotes/allowed_signers");
+    if try_symlink_file(&evil_signers, &bad_anchor_path).is_ok() {
+        let (code, _, err) = cli(
+            &no_anchor_dir,
+            &[
+                "edit",
+                "_shared/locked",
+                "--author",
+                "human",
+                "--summary",
+                "Symlink anchor",
+                "--sig",
+                evil_locked_sig.to_str().unwrap(),
+            ],
+            &fallback_env,
+            None,
+        );
+        assert_eq!(code, 1, "symlink trust anchor must fail closed: {err}");
+        assert!(err.contains("must not be a symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&no_anchor_locked).unwrap(), locked_orig);
+        fs::remove_file(&bad_anchor_path).unwrap();
+    }
+    fs::create_dir(&bad_anchor_path).unwrap();
+    let (code, _, err) = cli(
+        &no_anchor_dir,
+        &[
+            "edit",
+            "_shared/locked",
+            "--author",
+            "human",
+            "--summary",
+            "Dir anchor",
+            "--sig",
+            evil_locked_sig.to_str().unwrap(),
+        ],
+        &fallback_env,
+        None,
+    );
+    assert_eq!(code, 1, "directory trust anchor must fail closed: {err}");
+    assert!(err.contains("is not a regular file"), "{err}");
+    assert_eq!(fs::read_to_string(&no_anchor_locked).unwrap(), locked_orig);
+
+    // Legitimate human unlock works with `--sig` alone (auto-using store's trusted `allowed_signers`)
+    // AND with explicit `--signers` matching the store's canonical `allowed_signers`.
+    let human_locked_sig = sign_note_c1(&human_key, &locked_path, &key_dir.join("human_locked"));
+    let (code, _, err) = cli(
+        &dir,
+        &[
+            "edit",
+            "_shared/locked",
+            "--author",
+            "human",
+            "--summary",
+            "Legitimate human update",
+            "--sig",
+            human_locked_sig.to_str().unwrap(),
+        ],
+        &fallback_env,
+        None,
+    );
+    assert_eq!(code, 0, "valid --sig alone must unlock: {err}");
+    assert!(fs::read_to_string(&locked_path)
+        .unwrap()
+        .contains("Legitimate human update"));
+
+    let human_log_sig = sign_note_c1(&human_key, &locked_log_path, &key_dir.join("human_log"));
+    let (code, _, err) = cli(
+        &dir,
+        &[
+            "append",
+            "_shared/locked-log",
+            "--heading",
+            "Verified entry",
+            "--body",
+            "Signed by trusted human.",
+            "--sig",
+            human_log_sig.to_str().unwrap(),
+            "--signers",
+            ".swarmnotes/allowed_signers",
+        ],
+        &fallback_env,
+        None,
+    );
+    assert_eq!(code, 0, "valid relative --signers must unlock: {err}");
+    assert!(fs::read_to_string(&locked_log_path)
+        .unwrap()
+        .contains("Signed by trusted human."));
+
+    let human_locked_sig2 = sign_note_c1(&human_key, &locked_path, &key_dir.join("human_locked2"));
+    let (code, out, err) = cli(
+        &dir,
+        &[
+            "supersede",
+            "_shared/locked",
+            "_shared/replacement",
+            "--sig",
+            human_locked_sig2.to_str().unwrap(),
+        ],
+        &fallback_env,
+        None,
+    );
+    assert_eq!(code, 0, "valid supersede --sig alone must unlock: {err}");
+    assert_eq!(out, "_shared/locked -> _shared/replacement\n");
+
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(no_anchor_dir);
+    let _ = fs::remove_dir_all(scratch_store);
+    let _ = fs::remove_dir_all(key_dir);
+}

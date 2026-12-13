@@ -18,11 +18,11 @@ use std::process::{Command, Stdio};
 
 pub const DEFAULT_NAMESPACE: &str = "sigillum";
 
-/// CLI unlock material passed via `--sig`, `--signers`, and optional `--namespace`.
+/// CLI unlock material passed via `--sig`, optional `--signers`, and optional `--namespace`.
 #[derive(Debug, Clone)]
 pub struct Unlock<'a> {
     pub sig: &'a Path,
-    pub signers: &'a Path,
+    pub signers: Option<&'a Path>,
     pub namespace: &'a str,
 }
 
@@ -43,11 +43,14 @@ pub fn immutable_refusal(note_id: &str) -> NoteError {
 /// Enforce the `immutable: true` lock on `note_id` before any mutation.
 ///
 /// - When `note` does not have `immutable: true`, returns `Ok(None)`.
-/// - When `unlock` is `None` (all MCP calls, and CLI calls without `--sig` +
-///   `--signers`), fails closed with `immutable_refusal`.
-/// - When `unlock` is `Some`, verifies the detached signature over `note_path`
-///   via Contract 2; fails closed on any verification error.
+/// - When `unlock` is `None` (all MCP calls, and CLI calls without `--sig`),
+///   fails closed with `immutable_refusal`.
+/// - When `unlock` is `Some`, pins verification strictly to the store's
+///   canonical `<store>/allowed_signers` trust anchor (rejecting missing,
+///   symlinked, or caller-overridden `--signers` paths) and verifies the
+///   detached signature over `note_path` via Contract 2.
 pub fn check_immutable_write(
+    root: &Path,
     note_id: &str,
     note_path: &Path,
     is_immutable: bool,
@@ -59,7 +62,8 @@ pub fn check_immutable_write(
     let Some(unlock) = unlock else {
         return Err(immutable_refusal(note_id));
     };
-    let verified = verify_detached(note_path, unlock.sig, unlock.signers, unlock.namespace)
+    let trusted_signers = resolve_trusted_signers(root, note_id, unlock.signers)?;
+    let verified = verify_detached(note_path, unlock.sig, &trusted_signers, unlock.namespace)
         .map_err(|err| {
             NoteError::new(format!(
                 "note {note_id} is immutable and signature verification failed: {}",
@@ -67,6 +71,74 @@ pub fn check_immutable_write(
             ))
         })?;
     Ok(Some(verified))
+}
+
+fn resolve_trusted_signers(
+    root: &Path,
+    note_id: &str,
+    requested_signers: Option<&Path>,
+) -> NoteResult<PathBuf> {
+    let Some(trusted) = crate::store::allowed_signers_for(root, note_id) else {
+        return Err(NoteError::new(format!(
+            "note {note_id} is immutable: store has no trusted allowed_signers; immutable unlock must use the store's trusted allowed_signers"
+        )));
+    };
+    require_regular_file(&trusted, "allowed_signers file").map_err(|err| {
+        NoteError::new(format!(
+            "note {note_id} is immutable and signature verification failed: {}",
+            err.message
+        ))
+    })?;
+    if let Some(requested) = requested_signers {
+        match fs::symlink_metadata(requested) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(NoteError::new(format!(
+                    "immutable unlock must use the store's trusted allowed_signers ({} must not be a symlink)",
+                    requested.display()
+                )));
+            }
+            Ok(meta) if meta.is_file() => {}
+            _ => {
+                return Err(NoteError::new(format!(
+                    "immutable unlock must use the store's trusted allowed_signers ({} does not match {})",
+                    requested.display(),
+                    trusted.display()
+                )));
+            }
+        }
+        let canon_trusted = fs::canonicalize(&trusted).map_err(|err| {
+            NoteError::new(format!(
+                "note {note_id} is immutable and signature verification failed: allowed_signers file {}: {err}",
+                trusted.display()
+            ))
+        })?;
+        let canon_requested = fs::canonicalize(requested).map_err(|_| {
+            NoteError::new(format!(
+                "immutable unlock must use the store's trusted allowed_signers ({} does not match {})",
+                requested.display(),
+                trusted.display()
+            ))
+        })?;
+        if !same_canonical_path(&canon_trusted, &canon_requested) {
+            return Err(NoteError::new(format!(
+                "immutable unlock must use the store's trusted allowed_signers ({} does not match {})",
+                requested.display(),
+                trusted.display()
+            )));
+        }
+    }
+    Ok(trusted)
+}
+
+fn same_canonical_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
 }
 
 /// Sidecar signature path `<note>.md.sig` for `relatum_check`.

@@ -8,5 +8,5 @@ options:
   --heading HEADING      one line; the date and time (UTC) are added before it
   --body BODY
   --sig SIG              detached OpenSSH signature unlocking an immutable note
-  --signers SIGNERS      OpenSSH allowed_signers file for --sig verification
+  --signers SIGNERS      optional path (must match the store's allowed_signers)
   --namespace NAMESPACE  signing namespace for --sig (default: sigillum)

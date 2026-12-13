@@ -428,7 +428,7 @@ fn root_for_write(err: &mut String, prog_name: &str) -> Result<std::path::PathBu
 
 struct OwnedUnlock {
     sig: std::path::PathBuf,
-    signers: std::path::PathBuf,
+    signers: Option<std::path::PathBuf>,
     namespace: String,
 }
 
@@ -436,7 +436,7 @@ impl OwnedUnlock {
     fn as_ref(&self) -> crate::sig::Unlock<'_> {
         crate::sig::Unlock {
             sig: &self.sig,
-            signers: &self.signers,
+            signers: self.signers.as_deref(),
             namespace: &self.namespace,
         }
     }
@@ -449,11 +449,10 @@ fn parse_unlock(
 ) -> Result<Option<OwnedUnlock>, NoteError> {
     match (sig, signers) {
         (None, None) => Ok(None),
-        (Some(_), None) => Err(NoteError::new("--sig requires --signers <allowed_signers>")),
         (None, Some(_)) => Err(NoteError::new("--signers requires --sig <file.sig>")),
-        (Some(sig), Some(signers)) => Ok(Some(OwnedUnlock {
+        (Some(sig), signers) => Ok(Some(OwnedUnlock {
             sig: std::path::PathBuf::from(sig),
-            signers: std::path::PathBuf::from(signers),
+            signers: signers.map(std::path::PathBuf::from),
             namespace: namespace
                 .filter(|ns| !ns.trim().is_empty())
                 .unwrap_or_else(|| crate::sig::DEFAULT_NAMESPACE.to_string()),

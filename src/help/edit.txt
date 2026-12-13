@@ -1,5 +1,5 @@
 edit a live note in place (only its author may edit it); immutable notes
-require --sig and --signers verified against a trusted human key
+require --sig verified against the store's trusted allowed_signers
 
 positional arguments:
   id
@@ -11,5 +11,5 @@ options:
   --body BODY            new body (replaces the whole body; - reads stdin)
   --tags TAGS            comma-separated tag slugs (empty string clears tags)
   --sig SIG              detached OpenSSH signature unlocking an immutable note
-  --signers SIGNERS      OpenSSH allowed_signers file for --sig verification
+  --signers SIGNERS      optional path (must match the store's allowed_signers)
   --namespace NAMESPACE  signing namespace for --sig (default: sigillum)

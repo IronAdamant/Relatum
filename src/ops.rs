@@ -762,7 +762,7 @@ pub fn edit_note_with_unlock(
     }
     let (_, path) = store::resolve_read_path(root, note_id)?;
     let mut note = store::load(root, note_id)?;
-    crate::sig::check_immutable_write(note_id, &path, note.is_immutable(), unlock)?;
+    crate::sig::check_immutable_write(root, note_id, &path, note.is_immutable(), unlock)?;
     if note.get_str("status") == Some("superseded") {
         let next = note.get_str("superseded_by").unwrap_or("?");
         return Err(NoteError::new(format!(
@@ -830,7 +830,7 @@ pub fn supersede_note_with_unlock(
     }
     let (_, path) = store::resolve_read_path(root, old)?;
     let mut note = store::load(root, old)?;
-    crate::sig::check_immutable_write(old, &path, note.is_immutable(), unlock)?;
+    crate::sig::check_immutable_write(root, old, &path, note.is_immutable(), unlock)?;
     let resolved = resolve(root, new)?;
     if resolved.chain.iter().any(|id| id == old) {
         let mut shown = vec![old.to_string()];

@@ -104,7 +104,7 @@ pub fn append_with_unlock(
     let (_, path) = store::resolve_read_path(root, note_id)?;
     let _lock = Lock::take(&path)?;
     let mut note = busy_retry(|| store::load(root, note_id))?;
-    crate::sig::check_immutable_write(note_id, &path, note.is_immutable(), unlock)?;
+    crate::sig::check_immutable_write(root, note_id, &path, note.is_immutable(), unlock)?;
     if note.get_str("status") == Some("superseded") {
         let next = note.get_str("superseded_by").unwrap_or("?");
         return Err(NoteError::new(format!(

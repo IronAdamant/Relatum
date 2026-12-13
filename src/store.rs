@@ -106,27 +106,31 @@ pub fn config_files(root: &Path, filename: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Resolve `allowed_signers` for a note at `note_path` under `root`.
+/// Resolve the canonical `allowed_signers` trust anchor for `note_id` under `root`.
+///
+/// Uses `symlink_metadata` so a symlink at the trust anchor is surfaced (and
+/// rejected fail-closed by `sig::verify_detached`) rather than silently skipped.
+/// Repo-tracked `_shared/*` notes strictly use their own store's `allowed_signers`
+/// and never fall back to an external `$SWARMNOTES_DIR` scratch store.
 pub fn allowed_signers_for(root: &Path, note_id: &str) -> Option<PathBuf> {
+    let eff_root = resolve_read_path(root, note_id)
+        .map(|(eff, _)| eff)
+        .unwrap_or_else(|_| root.to_path_buf());
     if note_id.starts_with("_shared/") {
+        let own = eff_root.join("allowed_signers");
+        return fs::symlink_metadata(&own).is_ok().then_some(own);
+    }
+    let has_external = std::env::var_os("SWARMNOTES_DIR").is_some_and(|v| !v.is_empty());
+    if has_external {
         if let Some(tier) = shared_tier(root) {
             let shared_signers = tier.store_dir.join("allowed_signers");
-            if shared_signers.is_file() {
+            if fs::symlink_metadata(&shared_signers).is_ok() {
                 return Some(shared_signers);
             }
         }
     }
-    let primary = root.join("allowed_signers");
-    if primary.is_file() {
-        return Some(primary);
-    }
-    if let Some(tier) = shared_tier(root) {
-        let shared_signers = tier.store_dir.join("allowed_signers");
-        if shared_signers.is_file() {
-            return Some(shared_signers);
-        }
-    }
-    None
+    let own = eff_root.join("allowed_signers");
+    fs::symlink_metadata(&own).is_ok().then_some(own)
 }
 
 pub fn find_root() -> NoteResult<PathBuf> {
