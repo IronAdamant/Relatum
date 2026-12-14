@@ -8,6 +8,7 @@
 //! - Optional `.glossary` retired-synonym ban with exact `id:line` (`2.6.2`)
 //! - Optional `<note>.md.sig` detached-signature verification on `immutable: true` notes (`2.6.2`)
 
+use crate::error::NoteResult;
 use crate::grammar::LOG_KIND;
 use crate::lint::{Issue, Severity};
 use crate::meta::{self, MetaVal, Note};
@@ -15,6 +16,7 @@ use crate::ops;
 use crate::section;
 use crate::sig;
 use crate::store;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -117,37 +119,42 @@ pub fn check_note_fields_and_body(
     }
 
     // Playbook H2 section cohesion warning (<25 lines).
-    for sec in section::parse_sections(&note.body) {
-        if sec.line_count < MIN_SECTION_LINES {
-            push(
-                Warning,
-                "thin section",
-                format!(
-                    "section #{} has {} lines; merge thin playbook sections (< {MIN_SECTION_LINES} lines)",
-                    sec.slug, sec.line_count
-                ),
-            );
+    if note.body.contains("## ") {
+        for sec in section::parse_sections(&note.body) {
+            if sec.line_count < MIN_SECTION_LINES {
+                push(
+                    Warning,
+                    "thin section",
+                    format!(
+                        "section #{} has {} lines; merge thin playbook sections (< {MIN_SECTION_LINES} lines)",
+                        sec.slug, sec.line_count
+                    ),
+                );
+            }
         }
     }
 
     // Mega-line hygiene warning (>400 chars outside code fences and Markdown tables).
-    let line_offset = body_line_offset(full_text);
-    each_unfenced_line(&note.body, |idx, line| {
-        if line.trim_start().starts_with('|') {
-            return;
-        }
-        let len = line.chars().count();
-        if len > MAX_PROSE_LINE_CHARS {
-            let file_line = line_offset + idx + 1;
-            push(
-                Warning,
-                "mega-line",
-                format!(
-                    "line {file_line} is {len} characters (limit {MAX_PROSE_LINE_CHARS}); wrap long prose lines"
-                ),
-            );
-        }
-    });
+    // A line cannot exceed MAX_PROSE_LINE_CHARS characters unless the body itself has more bytes.
+    if note.body.len() > MAX_PROSE_LINE_CHARS {
+        let line_offset = body_line_offset(full_text);
+        each_unfenced_line(&note.body, |idx, line| {
+            if line.len() <= MAX_PROSE_LINE_CHARS || line.trim_start().starts_with('|') {
+                return;
+            }
+            let len = line.chars().count();
+            if len > MAX_PROSE_LINE_CHARS {
+                let file_line = line_offset + idx + 1;
+                push(
+                    Warning,
+                    "mega-line",
+                    format!(
+                        "line {file_line} is {len} characters (limit {MAX_PROSE_LINE_CHARS}); wrap long prose lines"
+                    ),
+                );
+            }
+        });
+    }
 }
 
 fn push_issue(issues: &mut Vec<Issue>, id: &str, severity: Severity, class: &str, message: String) {
@@ -159,79 +166,367 @@ fn push_issue(issues: &mut Vec<Issue>, id: &str, severity: Severity, class: &str
     });
 }
 
-/// Store-wide Section 2 lint rules run after all notes in `scope` are loaded.
-pub fn check_store_rules(root: &Path, scope: &str, loaded: &[LoadedNote], issues: &mut Vec<Issue>) {
-    check_cross_links(root, loaded, issues);
-    check_3nf_overlap(root, scope, loaded, issues);
-    check_fixed_rule_budget(root, scope, loaded, issues);
-    check_glossary(root, loaded, issues);
-    check_immutable_sidecars(root, loaded, issues);
+/// Reusable buffers for streaming 8-gram `u64` shingling. Keeping one ring of
+/// `JACCARD_NGRAM` word strings and one sorted hash vector avoids allocating a
+/// `Vec<String>` or `HashSet` per note across multi-thousand-note stores.
+struct ShingleScratch {
+    ring: [String; JACCARD_NGRAM],
+    hashes: Vec<u64>,
 }
 
-fn check_cross_links(root: &Path, loaded: &[LoadedNote], issues: &mut Vec<Issue>) {
-    let mut top_folders: HashSet<String> = HashSet::new();
-    for item in loaded {
-        if let Some((first, _)) = item.id.split_once('/') {
-            top_folders.insert(first.to_string());
+impl ShingleScratch {
+    fn new() -> Self {
+        Self {
+            ring: std::array::from_fn(|_| String::new()),
+            hashes: Vec::new(),
         }
     }
-    top_folders.insert("_shared".to_string());
 
-    // Cache target_id -> Ok((final_id, slugs)) | Err(reason)
-    let mut cache: HashMap<String, Result<(String, Vec<String>), String>> = HashMap::new();
+    /// Stream lowercase alphanumeric words from `body` into sorted, deduplicated
+    /// 64-bit hashes of every `JACCARD_NGRAM`-word window.
+    fn collect(&mut self, body: &str) -> &[u64] {
+        self.hashes.clear();
+        let mut seen = 0usize;
+        let mut slot = 0usize;
+        self.ring[slot].clear();
+        let mut in_word = false;
 
-    for item in loaded {
-        let line_offset = body_line_offset(&item.text);
-        for link in section::cross_links(&item.note.body) {
-            let file_line = line_offset + link.line;
-            let resolved = cache
-                .entry(link.note_id.clone())
-                .or_insert_with(|| match ops::resolve(root, &link.note_id) {
-                    Ok(res) => {
-                        let slugs = section::parse_sections(&res.note.body)
-                            .into_iter()
-                            .map(|s| s.slug)
-                            .collect();
-                        Ok((res.final_id, slugs))
-                    }
-                    Err(err) => Err(err.message),
-                });
+        for ch in body.chars() {
+            if ch.is_alphanumeric() {
+                in_word = true;
+                for lc in ch.to_lowercase() {
+                    self.ring[slot].push(lc);
+                }
+            } else if in_word {
+                seen += 1;
+                if seen >= JACCARD_NGRAM {
+                    let start = (slot + 1) % JACCARD_NGRAM;
+                    self.hashes.push(hash_window(&self.ring, start));
+                }
+                slot = (slot + 1) % JACCARD_NGRAM;
+                self.ring[slot].clear();
+                in_word = false;
+            }
+        }
+        if in_word {
+            seen += 1;
+            if seen >= JACCARD_NGRAM {
+                let start = (slot + 1) % JACCARD_NGRAM;
+                self.hashes.push(hash_window(&self.ring, start));
+            }
+        }
+        self.hashes.sort_unstable();
+        self.hashes.dedup();
+        &self.hashes
+    }
+}
 
-            match resolved {
-                Ok((final_id, slugs)) => {
-                    if !slugs.iter().any(|s| s == &link.slug) {
+/// 64-bit FNV-1a over an 8-word window with `0xff` token separators (which
+/// cannot occur in valid UTF-8), followed by SplitMix64 avalanche mixing.
+fn hash_window(ring: &[String; JACCARD_NGRAM], start: usize) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    for i in 0..JACCARD_NGRAM {
+        for &b in ring[(start + i) % JACCARD_NGRAM].as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// Exact Jaccard similarity `|A ∩ B| / |A ∪ B|` on sorted, deduplicated `u64`
+/// shingle slices using zero heap allocations.
+fn jaccard_sorted(a: &[u64], b: &[u64]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        (inter as f64) / (union as f64)
+    }
+}
+
+/// Streaming store-wide Section 2 lint checker used by `lint::lint` so notes
+/// are checked one at a time and dropped immediately without keeping all note
+/// texts, parsed headers, or word token lists in memory.
+pub struct StoreChecker {
+    top_folders: HashSet<String>,
+    cross_link_cache: HashMap<String, Result<(String, Vec<String>), String>>,
+    shared_shingles: Vec<(String, Vec<u64>)>,
+    shingle_scratch: ShingleScratch,
+    checks_shared_budget: bool,
+    shared_active_bytes: usize,
+    glossary: Vec<GlossaryEntry>,
+}
+
+impl StoreChecker {
+    /// Prepare store-wide state from walked store entries and their raw texts.
+    /// When no `_shared/*` notes exist (or no non-`_shared` notes exist to compare),
+    /// zero 8-gram shingle buffers are allocated.
+    pub fn from_found(
+        root: &Path,
+        scope: &str,
+        found: &[store::Found],
+        texts: &[NoteResult<String>],
+    ) -> Self {
+        let mut checker = Self::init_common(root, scope, found.iter().map(|e| e.id.as_str()));
+        let has_scoped = found.iter().any(|e| !e.id.starts_with("_shared/"));
+        if has_scoped {
+            for (entry, text) in found.iter().zip(texts.iter()) {
+                if !entry.id.starts_with("_shared/") {
+                    continue;
+                }
+                let Ok(text) = text else { continue };
+                if meta::load_problem(text).is_some() {
+                    continue;
+                }
+                let note = meta::parse(text);
+                if note.get_str("status") != Some("superseded") {
+                    checker.add_shared_shingles(&entry.id, &note.body);
+                }
+            }
+            checker.load_external_shared_shingles(root);
+        }
+        checker
+    }
+
+    fn init_common<'a>(root: &Path, scope: &str, ids: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut top_folders = HashSet::new();
+        for id in ids {
+            if let Some((first, _)) = id.split_once('/') {
+                top_folders.insert(first.to_string());
+            }
+        }
+        top_folders.insert("_shared".to_string());
+        let trimmed = scope.trim_matches('/');
+        let checks_shared_budget =
+            trimmed.is_empty() || trimmed == "_shared" || trimmed.starts_with("_shared/");
+        Self {
+            top_folders,
+            cross_link_cache: HashMap::new(),
+            shared_shingles: Vec::new(),
+            shingle_scratch: ShingleScratch::new(),
+            checks_shared_budget,
+            shared_active_bytes: 0,
+            glossary: load_glossary(root),
+        }
+    }
+
+    fn add_shared_shingles(&mut self, id: &str, body: &str) {
+        let hashes = self.shingle_scratch.collect(body);
+        if !hashes.is_empty() {
+            self.shared_shingles.push((id.to_string(), hashes.to_vec()));
+        }
+    }
+
+    /// When linting a non-`_shared` scope, also index `_shared/*` kernel notes
+    /// so duplication against `_shared/*` is still detected.
+    fn load_external_shared_shingles(&mut self, root: &Path) {
+        if self.checks_shared_budget {
+            return;
+        }
+        let Ok(shared_found) = store::walk_notes(root, "_shared", false) else {
+            return;
+        };
+        let paths: Vec<&Path> = shared_found.iter().map(|e| e.path.as_path()).collect();
+        for (entry, text) in shared_found.iter().zip(meta::read_note_texts(&paths)) {
+            let Ok(text) = text else { continue };
+            if meta::load_problem(&text).is_some() {
+                continue;
+            }
+            let note = meta::parse(&text);
+            if note.get_str("status") != Some("superseded") {
+                self.add_shared_shingles(&entry.id, &note.body);
+            }
+        }
+    }
+
+    /// Run all store-wide rules against one loaded note without retaining it.
+    pub fn check_note(
+        &mut self,
+        root: &Path,
+        id: &str,
+        path: &Path,
+        text: &str,
+        note: &Note,
+        issues: &mut Vec<Issue>,
+    ) {
+        if note.body.contains('#') {
+            check_cross_links_note(
+                root,
+                id,
+                text,
+                note,
+                &self.top_folders,
+                &mut self.cross_link_cache,
+                issues,
+            );
+        }
+        let status = note.get_str("status");
+        if !self.shared_shingles.is_empty()
+            && !id.starts_with("_shared/")
+            && status != Some("superseded")
+        {
+            let scoped = self.shingle_scratch.collect(&note.body);
+            if !scoped.is_empty() {
+                for (shared_id, k_shingles) in &self.shared_shingles {
+                    let sim = jaccard_sorted(k_shingles, scoped);
+                    if sim >= JACCARD_THRESHOLD {
                         push_issue(
                             issues,
-                            &item.id,
-                            Severity::Error,
-                            "broken section link",
+                            id,
+                            Severity::Warning,
+                            "3nf overlap",
                             format!(
-                                "line {file_line}: broken link {}#{} (unknown section #{} in {final_id}; available: [{}])",
-                                link.note_id, link.slug, link.slug, slugs.join(", ")
+                                "duplicates {shared_id} ({JACCARD_NGRAM}-gram Jaccard {sim:.2} >= {JACCARD_THRESHOLD:.2}); cite it by id instead of copying"
                             ),
                         );
                     }
                 }
-                Err(reason) => {
-                    let known_scope = link
-                        .note_id
-                        .split_once('/')
-                        .is_some_and(|(first, _)| top_folders.contains(first));
-                    let looks_like_note_link = link.explicit_relatum
-                        || (link.note_id.contains('/')
-                            && (known_scope || !link.slug.chars().all(|c| c.is_ascii_digit())));
-                    if looks_like_note_link {
-                        push_issue(
-                            issues,
-                            &item.id,
-                            Severity::Error,
-                            "broken section link",
-                            format!(
-                                "line {file_line}: broken link {}#{} ({reason})",
-                                link.note_id, link.slug
-                            ),
-                        );
-                    }
+            }
+        }
+        if self.checks_shared_budget
+            && id.starts_with("_shared/")
+            && status.unwrap_or("active") == "active"
+        {
+            self.shared_active_bytes += text.len();
+        }
+        if !self.glossary.is_empty() && status != Some("superseded") {
+            check_glossary_note(id, text, note, &self.glossary, issues);
+        }
+        if note.is_immutable() {
+            check_immutable_sidecar_note(root, id, path, issues);
+        }
+    }
+
+    /// Emit aggregate store-wide checks (such as fixed-rule byte budget).
+    pub fn finish(&self, root: &Path, issues: &mut Vec<Issue>) {
+        if !self.checks_shared_budget {
+            return;
+        }
+        let Some(max_bytes) = load_max_fixed_rule_bytes(root, issues) else {
+            return;
+        };
+        if self.shared_active_bytes > max_bytes {
+            push_issue(
+                issues,
+                BUDGET_FILE,
+                Severity::Warning,
+                "fixed rule budget",
+                format!(
+                    "active _shared/ rules total {} bytes, exceeding max_fixed_rule_bytes ({max_bytes})",
+                    self.shared_active_bytes
+                ),
+            );
+        }
+    }
+}
+
+/// Store-wide Section 2 lint rules run after all notes in `scope` are loaded.
+pub fn check_store_rules(root: &Path, scope: &str, loaded: &[LoadedNote], issues: &mut Vec<Issue>) {
+    let mut checker =
+        StoreChecker::init_common(root, scope, loaded.iter().map(|item| item.id.as_str()));
+    let has_scoped = loaded.iter().any(|item| !item.id.starts_with("_shared/"));
+    if has_scoped {
+        for item in loaded {
+            if item.id.starts_with("_shared/") && item.note.get_str("status") != Some("superseded")
+            {
+                checker.add_shared_shingles(&item.id, &item.note.body);
+            }
+        }
+        checker.load_external_shared_shingles(root);
+    }
+    for item in loaded {
+        checker.check_note(root, &item.id, &item.path, &item.text, &item.note, issues);
+    }
+    checker.finish(root, issues);
+}
+
+fn check_cross_links_note(
+    root: &Path,
+    id: &str,
+    text: &str,
+    note: &Note,
+    top_folders: &HashSet<String>,
+    cache: &mut HashMap<String, Result<(String, Vec<String>), String>>,
+    issues: &mut Vec<Issue>,
+) {
+    let links = section::cross_links(&note.body);
+    if links.is_empty() {
+        return;
+    }
+    let line_offset = body_line_offset(text);
+    for link in links {
+        let file_line = line_offset + link.line;
+        let resolved = cache.entry(link.note_id.clone()).or_insert_with(|| {
+            match ops::resolve(root, &link.note_id) {
+                Ok(res) => {
+                    let slugs = section::parse_sections(&res.note.body)
+                        .into_iter()
+                        .map(|s| s.slug)
+                        .collect();
+                    Ok((res.final_id, slugs))
+                }
+                Err(err) => Err(err.message),
+            }
+        });
+
+        match resolved {
+            Ok((final_id, slugs)) => {
+                if !slugs.iter().any(|s| s == &link.slug) {
+                    push_issue(
+                        issues,
+                        id,
+                        Severity::Error,
+                        "broken section link",
+                        format!(
+                            "line {file_line}: broken link {}#{} (unknown section #{} in {final_id}; available: [{}])",
+                            link.note_id, link.slug, link.slug, slugs.join(", ")
+                        ),
+                    );
+                }
+            }
+            Err(reason) => {
+                let known_scope = link
+                    .note_id
+                    .split_once('/')
+                    .is_some_and(|(first, _)| top_folders.contains(first));
+                let looks_like_note_link = link.explicit_relatum
+                    || (link.note_id.contains('/')
+                        && (known_scope || !link.slug.chars().all(|c| c.is_ascii_digit())));
+                if looks_like_note_link {
+                    push_issue(
+                        issues,
+                        id,
+                        Severity::Error,
+                        "broken section link",
+                        format!(
+                            "line {file_line}: broken link {}#{} ({reason})",
+                            link.note_id, link.slug
+                        ),
+                    );
                 }
             }
         }
@@ -270,66 +565,6 @@ pub fn ngram_jaccard(a: &[String], b: &[String], n: usize) -> f64 {
         0.0
     } else {
         (inter as f64) / (union as f64)
-    }
-}
-
-fn check_3nf_overlap(root: &Path, scope: &str, loaded: &[LoadedNote], issues: &mut Vec<Issue>) {
-    let mut shared_tokens: Vec<(String, Vec<String>)> = Vec::new();
-    let mut scoped_tokens: Vec<(String, Vec<String>)> = Vec::new();
-
-    for item in loaded {
-        if item.note.get_str("status") == Some("superseded") {
-            continue;
-        }
-        let tokens = word_tokens(&item.note.body);
-        if tokens.len() < JACCARD_NGRAM {
-            continue;
-        }
-        if item.id.starts_with("_shared/") {
-            shared_tokens.push((item.id.clone(), tokens));
-        } else {
-            scoped_tokens.push((item.id.clone(), tokens));
-        }
-    }
-
-    // If checking a non-`_shared` scope, also load `_shared/` kernel notes so
-    // duplication against `_shared/*` is still detected.
-    let trimmed = scope.trim_matches('/');
-    if !trimmed.is_empty() && trimmed != "_shared" && !trimmed.starts_with("_shared/") {
-        if let Ok(shared_found) = store::walk_notes(root, "_shared", false) {
-            let paths: Vec<&Path> = shared_found.iter().map(|e| e.path.as_path()).collect();
-            for (entry, text) in shared_found.iter().zip(meta::read_note_texts(&paths)) {
-                let Ok(text) = text else { continue };
-                if meta::load_problem(&text).is_some() {
-                    continue;
-                }
-                let note = meta::parse(&text);
-                if note.get_str("status") == Some("superseded") {
-                    continue;
-                }
-                let tokens = word_tokens(&note.body);
-                if tokens.len() >= JACCARD_NGRAM {
-                    shared_tokens.push((entry.id.clone(), tokens));
-                }
-            }
-        }
-    }
-
-    for (scoped_id, s_toks) in &scoped_tokens {
-        for (shared_id, k_toks) in &shared_tokens {
-            let sim = ngram_jaccard(k_toks, s_toks, JACCARD_NGRAM);
-            if sim >= JACCARD_THRESHOLD {
-                push_issue(
-                    issues,
-                    scoped_id,
-                    Severity::Warning,
-                    "3nf overlap",
-                    format!(
-                        "duplicates {shared_id} ({JACCARD_NGRAM}-gram Jaccard {sim:.2} >= {JACCARD_THRESHOLD:.2}); cite it by id instead of copying"
-                    ),
-                );
-            }
-        }
     }
 }
 
@@ -379,38 +614,6 @@ fn load_max_fixed_rule_bytes(root: &Path, issues: &mut Vec<Issue>) -> Option<usi
     ceiling
 }
 
-fn check_fixed_rule_budget(
-    root: &Path,
-    scope: &str,
-    loaded: &[LoadedNote],
-    issues: &mut Vec<Issue>,
-) {
-    let trimmed = scope.trim_matches('/');
-    if !trimmed.is_empty() && trimmed != "_shared" && !trimmed.starts_with("_shared/") {
-        return;
-    }
-    let Some(max_bytes) = load_max_fixed_rule_bytes(root, issues) else {
-        return;
-    };
-    let total_bytes: usize = loaded
-        .iter()
-        .filter(|item| {
-            item.id.starts_with("_shared/")
-                && item.note.get_str("status").unwrap_or("active") == "active"
-        })
-        .map(|item| item.text.len())
-        .sum();
-    if total_bytes > max_bytes {
-        push_issue(
-            issues,
-            BUDGET_FILE,
-            Severity::Warning,
-            "fixed rule budget",
-            format!("active _shared/ rules total {total_bytes} bytes, exceeding max_fixed_rule_bytes ({max_bytes})"),
-        );
-    }
-}
-
 fn load_glossary(root: &Path) -> Vec<GlossaryEntry> {
     let mut entries = Vec::new();
     for path in store::config_files(root, GLOSSARY_FILE) {
@@ -440,41 +643,29 @@ fn load_glossary(root: &Path) -> Vec<GlossaryEntry> {
     entries
 }
 
-fn check_glossary(root: &Path, loaded: &[LoadedNote], issues: &mut Vec<Issue>) {
-    let entries = load_glossary(root);
-    if entries.is_empty() {
-        return;
-    }
-    for item in loaded {
-        if item.note.get_str("status") == Some("superseded") {
-            continue;
-        }
-        let line_offset = body_line_offset(&item.text);
-        each_unfenced_line(&item.note.body, |idx, line| {
-            let file_line = line_offset + idx + 1;
-            for entry in &entries {
-                if contains_term_ci(line, &entry.banned) {
-                    let message = match &entry.canonical {
-                        Some(canon) => format!(
-                            "{}:{file_line}: retired glossary term `{}` -> use `{canon}`",
-                            item.id, entry.banned
-                        ),
-                        None => format!(
-                            "{}:{file_line}: retired glossary term `{}`",
-                            item.id, entry.banned
-                        ),
-                    };
-                    push_issue(
-                        issues,
-                        &item.id,
-                        Severity::Warning,
-                        "glossary term",
-                        message,
-                    );
-                }
+fn check_glossary_note(
+    id: &str,
+    text: &str,
+    note: &Note,
+    entries: &[GlossaryEntry],
+    issues: &mut Vec<Issue>,
+) {
+    let line_offset = body_line_offset(text);
+    each_unfenced_line(&note.body, |idx, line| {
+        let file_line = line_offset + idx + 1;
+        for entry in entries {
+            if contains_term_ci(line, &entry.banned) {
+                let message = match &entry.canonical {
+                    Some(canon) => format!(
+                        "{id}:{file_line}: retired glossary term `{}` -> use `{canon}`",
+                        entry.banned
+                    ),
+                    None => format!("{id}:{file_line}: retired glossary term `{}`", entry.banned),
+                };
+                push_issue(issues, id, Severity::Warning, "glossary term", message);
             }
-        });
-    }
+        }
+    });
 }
 
 /// Case-insensitive whole-word/term match so banning `master` does not match
@@ -518,35 +709,86 @@ pub fn contains_term_ci(line: &str, term: &str) -> bool {
     false
 }
 
-fn check_immutable_sidecars(root: &Path, loaded: &[LoadedNote], issues: &mut Vec<Issue>) {
-    for item in loaded {
-        if !item.note.is_immutable() {
-            continue;
-        }
-        let sig_path = sig::sidecar_sig_path(&item.path);
-        if !sig_path.exists() {
-            continue;
-        }
-        let Some(signers) = store::allowed_signers_for(root, &item.id) else {
-            push_issue(
-                issues,
-                &item.id,
-                Severity::Warning,
-                "immutable signature",
-                "has .sig sidecar but allowed_signers is missing".into(),
+fn check_immutable_sidecar_note(root: &Path, id: &str, path: &Path, issues: &mut Vec<Issue>) {
+    let sig_path = sig::sidecar_sig_path(path);
+    if !sig_path.exists() {
+        return;
+    }
+    let Some(signers) = store::allowed_signers_for(root, id) else {
+        push_issue(
+            issues,
+            id,
+            Severity::Warning,
+            "immutable signature",
+            "has .sig sidecar but allowed_signers is missing".into(),
+        );
+        return;
+    };
+    if let Err(err) = sig::verify_detached(path, &sig_path, &signers, sig::DEFAULT_NAMESPACE) {
+        push_issue(
+            issues,
+            id,
+            Severity::Warning,
+            "immutable signature",
+            format!("signature verification failed: {}", err.message),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_u64_shingles_match_exact_ngram_jaccard() {
+        let cases = [
+            (
+                "Never run git reset hard or git clean force inside shared agent worktrees.",
+                "Task reminder: NEVER run git reset hard or git clean force inside shared agent worktrees when rolling back.",
+            ),
+            (
+                "Body of note 0. A short fact for the checker.",
+                "Body of note 1. A short fact for the checker.",
+            ),
+            (
+                "One two three four five six seven eight one two three four five six seven eight.",
+                "One two three four five six seven eight nine ten.",
+            ),
+            ("Too short to shingle.", "Also short."),
+            (
+                "Über Straße alpha beta gamma delta epsilon zeta eta theta.",
+                "über straße alpha beta gamma delta epsilon zeta eta iota.",
+            ),
+        ];
+        let mut scratch = ShingleScratch::new();
+        for (a, b) in cases {
+            let tok_a = word_tokens(a);
+            let tok_b = word_tokens(b);
+            let exact = ngram_jaccard(&tok_a, &tok_b, JACCARD_NGRAM);
+            let set_a = scratch.collect(a).to_vec();
+            let set_b = scratch.collect(b);
+            let streamed = jaccard_sorted(&set_a, set_b);
+            assert!(
+                (exact - streamed).abs() < 1e-12,
+                "mismatch for ({a:?}, {b:?}): exact={exact}, streamed={streamed}"
             );
-            continue;
-        };
-        if let Err(err) =
-            sig::verify_detached(&item.path, &sig_path, &signers, sig::DEFAULT_NAMESPACE)
-        {
-            push_issue(
-                issues,
-                &item.id,
-                Severity::Warning,
-                "immutable signature",
-                format!("signature verification failed: {}", err.message),
-            );
         }
+    }
+
+    #[test]
+    fn store_checker_skips_shingles_when_no_shared_notes_exist() {
+        let found = vec![store::Found {
+            id: "b0/n0".to_string(),
+            path: PathBuf::from("b0/n0.md"),
+            modified: None,
+            len: None,
+        }];
+        let texts = vec![Ok(
+            "---\nkind: decision\nsummary: s\n---\n\nOne two three four five six seven eight nine.\n"
+                .to_string(),
+        )];
+        let checker = StoreChecker::from_found(Path::new("."), "", &found, &texts);
+        assert!(checker.shared_shingles.is_empty());
+        assert_eq!(checker.shingle_scratch.hashes.capacity(), 0);
     }
 }

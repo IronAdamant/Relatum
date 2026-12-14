@@ -83,54 +83,60 @@ pub fn lint(root: &Path, scope: &str) -> NoteResult<Lint> {
     let found = store::walk_notes(root, scope, false)?;
     let paths: Vec<&Path> = found.iter().map(|entry| entry.path.as_path()).collect();
     let texts = meta::read_note_texts(&paths);
+    drop(paths);
+    let mut checker = crate::lint_rules::StoreChecker::from_found(root, scope, &found, &texts);
     let mut damaged = 0;
-    let mut loads = Vec::new();
-    let mut loaded_notes = Vec::new();
+    let mut loads = Vec::with_capacity(found.len());
     for (entry, text) in found.iter().zip(texts) {
         let id = &entry.id;
-        let mut push = |severity, class: &str, message: String| {
-            issues.push(Issue {
-                id: id.clone(),
-                severity,
-                class: class.to_string(),
-                message,
-            })
-        };
         let ok = match text {
             Ok(text) => {
                 let broken = meta::load_problem(&text).is_some();
-                note_issues(root, id, &text, &mut push);
+                let parsed = meta::parse(&text);
+                {
+                    let mut push = |severity, class: &str, message: String| {
+                        issues.push(Issue {
+                            id: id.clone(),
+                            severity,
+                            class: class.to_string(),
+                            message,
+                        })
+                    };
+                    note_issues_parsed(root, id, &text, &parsed, &mut push);
+                }
                 if broken {
                     damaged += 1;
+                } else {
+                    checker.check_note(root, id, &entry.path, &text, &parsed, &mut issues);
                 }
-                let parsed = meta::parse(&text);
-                let loads_ok = !broken
+                !broken
                     && grammar::valid_id(id)
                     && parsed
                         .get_str("kind")
-                        .is_some_and(|kind| KINDS.contains(&kind));
-                if !broken {
-                    loaded_notes.push(crate::lint_rules::LoadedNote {
-                        id: id.clone(),
-                        path: entry.path.clone(),
-                        text,
-                        note: parsed,
-                    });
-                }
-                loads_ok
+                        .is_some_and(|kind| KINDS.contains(&kind))
             }
             Err(err) => {
                 if !grammar::valid_id(id) {
-                    push(Severity::Error, "invalid id", invalid_id());
+                    issues.push(Issue {
+                        id: id.clone(),
+                        severity: Severity::Error,
+                        class: "invalid id".to_string(),
+                        message: invalid_id(),
+                    });
                 }
-                push(Severity::Error, "not utf-8", err.to_string());
+                issues.push(Issue {
+                    id: id.clone(),
+                    severity: Severity::Error,
+                    class: "not utf-8".to_string(),
+                    message: err.to_string(),
+                });
                 damaged += 1;
                 false
             }
         };
         loads.push((id.clone(), ok));
     }
-    crate::lint_rules::check_store_rules(root, scope, &loaded_notes, &mut issues);
+    checker.finish(root, &mut issues);
     Ok(Lint {
         notes: found.len(),
         damaged,
@@ -150,11 +156,21 @@ pub fn note_issues(
     text: &str,
     push: &mut dyn FnMut(Severity, &str, String),
 ) {
+    let note = meta::parse(text);
+    note_issues_parsed(root, id, text, &note, push);
+}
+
+fn note_issues_parsed(
+    root: &Path,
+    id: &str,
+    text: &str,
+    note: &meta::Note,
+    push: &mut dyn FnMut(Severity, &str, String),
+) {
     use Severity::{Error, Warning};
     if !grammar::valid_id(id) {
         push(Error, "invalid id", invalid_id());
     }
-    let note = meta::parse(text);
     let from_title = note.summary_from_title().is_some();
     let structural = meta::frontmatter_issues(text);
     let stop = structural
@@ -279,7 +295,7 @@ pub fn note_issues(
             format!("body is {words} words; consider splitting (budget {WORD_BUDGET})"),
         );
     }
-    crate::lint_rules::check_note_fields_and_body(&note, text, push);
+    crate::lint_rules::check_note_fields_and_body(note, text, push);
 }
 
 /// What to do about one class of problem, in an agent's words. `tool`
