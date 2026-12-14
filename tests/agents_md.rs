@@ -495,3 +495,29 @@ fn gemini_md_fallback_shapes_surface_and_precedence() {
     drop(session);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn gemini_md_fallback_and_agents_md_precedence() {
+    let dir = project("gemini");
+    fs::write(
+        dir.join("GEMINI.md"),
+        "# Project\n\n```agent-tools\nrelatum: disable lint, setup\n```\n",
+    )
+    .unwrap();
+    let mut session = Session::start(&dir, &[]);
+    session.initialize();
+    assert_eq!(
+        session.tools().1,
+        strings(&["ls", "get", "new", "edit", "supersede", "append"])
+    );
+    // Adding AGENTS.md takes precedence over GEMINI.md and notifies mid-session.
+    agents_md(&dir, "relatum: disable revise\n");
+    let (notes, names) = session.tools();
+    assert_eq!(notes, strings(&["notifications/tools/list_changed"]));
+    assert_eq!(
+        names,
+        strings(&["init", "ls", "get", "new", "check", "append"])
+    );
+    drop(session);
+    let _ = fs::remove_dir_all(dir);
+}
