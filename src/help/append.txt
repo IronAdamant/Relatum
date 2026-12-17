@@ -8,5 +8,5 @@ options:
   --heading HEADING      one line; the date and time (UTC) are added before it
   --body BODY
   --sig SIG              detached OpenSSH signature unlocking an immutable note
-  --signers SIGNERS      optional path (must match the store's allowed_signers)
-  --namespace NAMESPACE  signing namespace for --sig (default: sigillum)
+  --signers SIGNERS      optional path (must match your signers file)
+  --namespace NAMESPACE  signing namespace for --sig (default: relatum-unlock)

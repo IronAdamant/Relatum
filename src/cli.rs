@@ -96,6 +96,7 @@ fn dispatch(
             tags,
             body,
             supersedes,
+            amends,
             batch: None,
         } => {
             let body = match body {
@@ -104,35 +105,28 @@ fn dispatch(
                 None => stdin.to_string(),
             };
             let root = root_for_write(err, prog_name)?;
-            if let Some(old) = supersedes.filter(|old| !old.is_empty()) {
-                let item = ops::NewNote {
-                    id,
-                    kind,
-                    summary,
-                    body,
-                    author,
-                    tags: tags.map(TagsIn::Csv),
-                    supersedes: Some(old),
-                };
-                for added in ops::add_notes(&root, vec![item], false)? {
-                    out.push_str(&format!("{}\n", added.id));
-                    if let Some(old) = added.superseded {
-                        out.push_str(&format!("{old} -> {}\n", added.id));
-                    }
+            let item = ops::NewNote {
+                id,
+                kind,
+                summary,
+                body,
+                author,
+                tags: tags.map(TagsIn::Csv),
+                supersedes: supersedes.filter(|old| !old.is_empty()),
+                amends: amends.filter(|old| !old.is_empty()),
+            };
+            for added in ops::add_notes(&root, vec![item], false)? {
+                for warn in &added.warnings {
+                    err.push_str(&format!("{prog_name}: warning: {warn}\n"));
                 }
-                return Ok(0);
+                out.push_str(&format!("{}\n", added.id));
+                if let Some(old) = added.superseded {
+                    out.push_str(&format!("{old} -> {}\n", added.id));
+                }
+                if let Some(target) = added.amended {
+                    out.push_str(&format!("{} amends {target}\n", added.id));
+                }
             }
-            let id = ops::add_note(
-                &root,
-                &id,
-                &kind,
-                &summary,
-                &body,
-                author.as_deref(),
-                tags.map(TagsIn::Csv),
-            )?;
-            out.push_str(&id);
-            out.push('\n');
             Ok(0)
         }
         Command::Ls {
@@ -156,6 +150,7 @@ fn dispatch(
                 limit,
                 details,
                 bodies,
+                lenient_scope: false,
             };
             let listing = ops::list_notes_with(&root, &query)?;
             if bodies {
@@ -177,7 +172,9 @@ fn dispatch(
             let mut printed = 0usize;
             for requested in &ids {
                 let (id_and_anchor, pinned) = crate::stamp::split_pinned(requested);
-                let (id, anchor) = crate::section::split_anchor(id_and_anchor);
+                let (raw_id, anchor) = crate::section::split_anchor(id_and_anchor);
+                let cleaned = crate::grammar::cleaned_id(raw_id);
+                let id = cleaned.as_deref().unwrap_or(raw_id);
                 let pinned = match pinned.map(crate::stamp::parse_expect).transpose() {
                     Ok(pinned) => pinned.map(|pinned| pinned.to_string()),
                     Err(error) => {
@@ -189,6 +186,11 @@ fn dispatch(
                 let expected = pinned.or_else(|| expect.clone());
                 match ops::resolve(&root, id) {
                     Ok(mut resolved) => {
+                        if let Some(clean) = &cleaned {
+                            err.push_str(&format!(
+                                "{prog_name}: warning: cleaned id \"{raw_id}\" to \"{clean}\"\n"
+                            ));
+                        }
                         let line = stamp_line(&resolved.stamp(), expected.as_deref(), stamp);
                         if let Some(slug) = anchor {
                             let extracted = crate::section::extract(
@@ -228,7 +230,13 @@ fn dispatch(
                         out.push_str(&ops::format_get(&resolved, line.as_deref()));
                     }
                     Err(error) => {
-                        err.push_str(&format!("{prog_name}: {error}\n"));
+                        let mut msg = error.message;
+                        if msg == format!("no such note: {id}") {
+                            if let Some(hint) = ops::missing_note_hint(&root, id) {
+                                msg = format!("{msg} ({hint})");
+                            }
+                        }
+                        err.push_str(&format!("{prog_name}: {msg}\n"));
                         failed = true;
                     }
                 }
@@ -242,7 +250,7 @@ fn dispatch(
             signers,
             namespace,
         } => {
-            let root = store::find_root()?;
+            let root = root_for_write(err, prog_name)?;
             let unlock = parse_unlock(sig, signers, namespace)?;
             let unlock_ref = unlock.as_ref().map(OwnedUnlock::as_ref);
             let (old, new, _) =
@@ -289,7 +297,7 @@ fn dispatch(
                 None if stdin_is_tty => String::new(),
                 None => stdin.to_string(),
             };
-            let root = store::find_root()?;
+            let root = root_for_write(err, prog_name)?;
             let unlock = parse_unlock(sig, signers, namespace)?;
             let unlock_ref = unlock.as_ref().map(OwnedUnlock::as_ref);
             let done =
@@ -306,6 +314,7 @@ fn dispatch(
             summary,
             body,
             tags,
+            amends,
             sig,
             signers,
             namespace,
@@ -315,6 +324,7 @@ fn dispatch(
                 Some(val) => Some(val),
                 None if summary.is_none()
                     && tags.is_none()
+                    && amends.is_none()
                     && !stdin_is_tty
                     && !stdin.trim().is_empty() =>
                 {
@@ -340,6 +350,7 @@ fn dispatch(
                 summary,
                 body,
                 tags,
+                amends,
             };
             let (updated, _) =
                 ops::edit_note_with_unlock(&root, &id, &author, change, unlock_ref.as_ref())?;
@@ -391,6 +402,13 @@ fn dispatch(
                 let fix = text("fix");
                 if !fix.is_empty() {
                     out.push_str(&format!("fix: {fix}\n"));
+                }
+                if let Some(crate::json::Value::Array(warnings)) = report.get("warnings") {
+                    for warn in warnings {
+                        if let Some(line) = warn.as_str() {
+                            out.push_str(&format!("warning: {line}\n"));
+                        }
+                    }
                 }
             }
             Ok(0)
@@ -455,7 +473,7 @@ fn parse_unlock(
             signers: signers.map(std::path::PathBuf::from),
             namespace: namespace
                 .filter(|ns| !ns.trim().is_empty())
-                .unwrap_or_else(|| crate::sig::DEFAULT_NAMESPACE.to_string()),
+                .unwrap_or_else(|| crate::sig::UNLOCK_NAMESPACE.to_string()),
         })),
     }
 }
@@ -473,6 +491,7 @@ pub fn main_from_env(args: &[String], prog_name: &str) -> i32 {
             summary: None,
             body: None,
             tags: None,
+            amends: None,
             ..
         }) => true,
         Parsed::Run(Command::Edit {

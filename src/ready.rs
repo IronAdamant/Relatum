@@ -6,6 +6,7 @@ use crate::json::{self, Value};
 use crate::mcp_groups::Groups;
 use crate::meta;
 use crate::prog;
+use crate::sig_os;
 use crate::store;
 
 /// Kinds a brief treats as rules every agent follows.
@@ -34,6 +35,7 @@ pub fn report() -> Value {
                     prog::shown("new")
                 ),
                 None,
+                Vec::new(),
             )
         }
         Err(err) => {
@@ -46,9 +48,11 @@ pub fn report() -> Value {
                     prog::shown("new")
                 ),
                 None,
+                Vec::new(),
             )
         }
     };
+    let warnings = project_signers_warnings(&root);
     let found = match store::walk_notes(&root, "", false) {
         Ok(found) => found,
         Err(err) => {
@@ -57,6 +61,7 @@ pub fn report() -> Value {
                 "damaged",
                 &format!("the store cannot be read: {}", err.message),
                 None,
+                warnings,
             )
         }
     };
@@ -84,7 +89,7 @@ pub fn report() -> Value {
     let notes = found.len();
     let counts = format!("{notes} notes ({rules} rules, {logs} logs)");
     match first {
-        None => answer(true, "ready", &counts, None),
+        None => answer(true, "ready", &counts, None, warnings),
         // The notes that load are still served (and the rules among them),
         // so the store is usable; the summary names the first cause.
         Some(first) => answer(
@@ -92,17 +97,62 @@ pub fn report() -> Value {
             "damaged",
             &format!("{damaged} of {notes} notes do not load; first {first}"),
             named("check"),
+            warnings,
         ),
     }
 }
 
-fn answer(ready: bool, state: &str, summary: &str, fix: Option<String>) -> Value {
-    json::obj(vec![
+fn project_signers_warnings(root: &std::path::Path) -> Vec<String> {
+    let target = sig_os::user_signers_file()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<home>/.config/sigillum/allowed_signers".to_string());
+    sig_os::ignored_project_signers(root)
+        .into_iter()
+        .map(|ignored| {
+            format!(
+                "{} is no longer read; your signers file lives at {target}",
+                ignored.display()
+            )
+        })
+        .collect()
+}
+
+fn answer(
+    ready: bool,
+    state: &str,
+    summary: &str,
+    fix: Option<String>,
+    warnings: Vec<String>,
+) -> Value {
+    let signers = sig_os::user_signers_file();
+    let signers_state = sig_os::signers_file_state(signers.as_deref());
+    let verifier = sig_os::system_verifier();
+    let mut pairs = vec![
         ("tool", json::s(prog::NAME)),
         ("version", json::s(prog::VERSION)),
         ("ready", json::bool_val(ready)),
         ("state", json::s(state)),
         ("summary", json::s(&meta::clip(summary, 150))),
         ("fix", fix.map(|fix| json::s(&fix)).unwrap_or(Value::Null)),
-    ])
+        (
+            "signers_file",
+            signers
+                .map(|p| json::s(&p.display().to_string()))
+                .unwrap_or(Value::Null),
+        ),
+        ("signers_file_state", json::s(&signers_state)),
+        (
+            "verifier",
+            verifier
+                .map(|p| json::s(&p.display().to_string()))
+                .unwrap_or(Value::Null),
+        ),
+    ];
+    if !warnings.is_empty() {
+        pairs.push((
+            "warnings",
+            json::arr(warnings.iter().map(|w| json::s(w)).collect()),
+        ));
+    }
+    json::obj(pairs)
 }

@@ -55,6 +55,8 @@ pub struct Appended {
     pub updated: String,
     /// The log's stamp after the append.
     pub stamp: String,
+    /// This call created the log (there was no note of that id).
+    pub created: bool,
 }
 
 /// Add a dated section to the end of a log note. The heading is
@@ -71,6 +73,51 @@ pub fn append_with_unlock(
     heading: &str,
     body: &str,
     unlock: Option<&crate::sig::Unlock<'_>>,
+) -> NoteResult<Appended> {
+    append_entry(root, note_id, heading, body, None, unlock)
+}
+
+/// The summary of a log made by its first append, when the caller gave none.
+fn started_summary(heading: &str) -> String {
+    meta::clip(&format!("Log, started with: {heading}"), SUMMARY_MAX - 3)
+}
+
+/// `append_with_unlock`. When no note has the id, the first append creates
+/// the log (`kind: log`, with `summary`, or one made from the heading), so a
+/// running record needs no step before its first entry.
+pub fn append_entry(
+    root: &Path,
+    note_id: &str,
+    heading: &str,
+    body: &str,
+    summary: Option<&str>,
+    unlock: Option<&crate::sig::Unlock<'_>>,
+) -> NoteResult<Appended> {
+    append_entry_with_policy(
+        root,
+        note_id,
+        heading,
+        body,
+        summary,
+        None,
+        unlock,
+        &crate::sig::VerifyPolicy::system(),
+    )
+}
+
+/// `append_entry` with an explicit UTC timestamp (`YYYY-MM-DD HH:MMZ`) and
+/// `VerifyPolicy` for library callers (tests); CLI/MCP always use system time
+/// and `VerifyPolicy::system()`.
+#[allow(clippy::too_many_arguments)]
+pub fn append_entry_with_policy(
+    root: &Path,
+    note_id: &str,
+    heading: &str,
+    body: &str,
+    summary: Option<&str>,
+    when_utc: Option<&str>,
+    unlock: Option<&crate::sig::Unlock<'_>>,
+    policy: &crate::sig::VerifyPolicy<'_>,
 ) -> NoteResult<Appended> {
     let heading = heading.trim().trim_start_matches('#').trim();
     if heading.is_empty() {
@@ -102,9 +149,38 @@ pub fn append_with_unlock(
         )));
     }
     let (_, path) = store::resolve_read_path(root, note_id)?;
+    let mut created = false;
+    if !path.is_file() {
+        let summary = match summary.map(str::trim).filter(|text| !text.is_empty()) {
+            Some(text) => crate::ops::fit_summary(text)?.summary,
+            None => started_summary(heading),
+        };
+        let log = meta::Note {
+            fields: vec![
+                ("kind".into(), MetaVal::Str(LOG_KIND.into())),
+                ("summary".into(), MetaVal::Str(summary)),
+                ("updated".into(), MetaVal::Str(clock::today())),
+            ],
+            body: String::new(),
+            header: None,
+        };
+        match store::create(root, note_id, &log) {
+            Ok(_) => created = true,
+            // Another first append got there first: add to its log.
+            Err(err) if err.message.starts_with("note already exists: ") => {}
+            Err(err) => return Err(err),
+        }
+    }
+    // Again: a log just created under _shared may live in the other tier.
+    let (_, path) = store::resolve_read_path(root, note_id)?;
     let _lock = Lock::take(&path)?;
-    let mut note = busy_retry(|| store::load(root, note_id))?;
-    crate::sig::check_immutable_write(root, note_id, &path, note.is_immutable(), unlock)?;
+    let before_text = busy_retry(|| store::load_text(root, note_id))?;
+    let before_stamp = crate::stamp::of_text(&before_text);
+    let mut note = meta::parse(&before_text);
+    let is_immutable = note.is_immutable();
+    if is_immutable && unlock.is_none() {
+        return Err(crate::sig::immutable_refusal(note_id));
+    }
     if note.get_str("status") == Some("superseded") {
         let next = note.get_str("superseded_by").unwrap_or("?");
         return Err(NoteError::new(format!(
@@ -113,14 +189,29 @@ pub fn append_with_unlock(
     }
     let kind = note.get_str("kind").unwrap_or("");
     if kind != LOG_KIND {
+        let other = format!("{note_id}-log");
+        let elsewhere = if crate::grammar::valid_id(&other) {
+            format!(
+                " Send the same heading and body with id {other} (a log is made on its first \
+                 entry), or have the note's author replace its body with edit."
+            )
+        } else {
+            String::new()
+        };
         return Err(NoteError::new(format!(
-            "{note_id} is a {} note, not a log; only kind: log notes take appended sections",
+            "{note_id} is a {} note, not a log, so nothing was added: only kind: log notes take \
+             dated sections.{elsewhere}",
             if kind.is_empty() { "kindless" } else { kind }
         )));
     }
-    let stamp = clock::format_utc(clock::epoch_secs(std::time::SystemTime::now()));
-    // 2026-11-29T14:05:09Z -> 2026-11-29 14:05Z
-    let when = format!("{} {}Z", &stamp[..10], &stamp[11..16]);
+    let when = match when_utc {
+        Some(ts) => ts.to_string(),
+        None => {
+            let stamp = clock::format_utc(clock::epoch_secs(std::time::SystemTime::now()));
+            // 2026-11-29T14:05:09Z -> 2026-11-29 14:05Z
+            format!("{} {}Z", &stamp[..10], &stamp[11..16])
+        }
+    };
     let heading_line = format!("{when} {heading}");
     let mut text = note.body.trim_end_matches('\n').to_string();
     if !text.is_empty() {
@@ -131,6 +222,16 @@ pub fn append_with_unlock(
     let today = clock::today();
     note.set("updated", MetaVal::Str(today.clone()));
     let text = meta::render(&note);
+    let after_stamp = crate::stamp::of_text(&text);
+    crate::sig::check_immutable_write_with(
+        note_id,
+        "append",
+        &before_stamp,
+        &after_stamp,
+        is_immutable,
+        unlock,
+        policy,
+    )?;
     busy_retry(|| {
         meta::write_note_file(&path, &text).map_err(|err| NoteError::new(err.to_string()))
     })?;
@@ -138,7 +239,8 @@ pub fn append_with_unlock(
         heading: heading_line,
         sections: section_starts(&note.body).len(),
         updated: today,
-        stamp: crate::stamp::of_text(&text),
+        stamp: after_stamp,
+        created,
     })
 }
 

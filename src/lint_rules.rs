@@ -1,12 +1,11 @@
-//! Section 2 hygiene lints for `relatum check` / `relatum_check`:
-//! - Frontmatter validation for `use_for`, `do_not_use_for`, `route_to`, `immutable`
-//! - `<25`-line playbook H2 section cohesion warning (`2.6.1`)
-//! - 100% `<id>#<slug>` cross-link resolution error check (`2.6.1`)
-//! - Cross-note 8-gram word Jaccard overlap (`>= 0.05`) between `_shared/*` and task scopes (`2.6.2`)
-//! - `>400`-char non-table prose mega-line warning (`2.6.2`)
-//! - `max_fixed_rule_bytes` brief-floor budget warning via `.budget` or env (`2.6.2`)
-//! - Optional `.glossary` retired-synonym ban with exact `id:line` (`2.6.2`)
-//! - Optional `<note>.md.sig` detached-signature verification on `immutable: true` notes (`2.6.2`)
+//! Hygiene lints for `relatum check` / `relatum_check`:
+//! - Frontmatter validation for `use_for`, `do_not_use_for`, `route_to`, `immutable`, `amends`, `amended_by`
+//! - 100% `<id>#<slug>` cross-link resolution error check
+//! - Cross-note 8-gram word Jaccard overlap (`>= 0.05`) between `_shared/*` and task scopes
+//! - `>400`-char non-table prose mega-line warning
+//! - `max_fixed_rule_bytes` brief-floor budget warning via `.budget` or env
+//! - Optional `.glossary` retired-synonym ban with exact `id:line`
+//! - Detached-signature verification on `immutable: true` notes with `.sig` sidecars
 
 use crate::error::NoteResult;
 use crate::grammar::LOG_KIND;
@@ -21,8 +20,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Minimum H2 section length (lines) on non-log playbook/rule notes.
-pub const MIN_SECTION_LINES: usize = 25;
 /// Maximum prose line length (characters) outside code fences and tables.
 pub const MAX_PROSE_LINE_CHARS: usize = 400;
 /// Word n-gram width for 3NF duplication detection.
@@ -112,26 +109,12 @@ pub fn check_note_fields_and_body(
         }
     }
 
+    crate::amend::check_note_fields(note, push);
+
     let is_log = note.get_str("kind") == Some(LOG_KIND);
     let is_superseded = note.get_str("status") == Some("superseded");
     if is_log || is_superseded {
         return;
-    }
-
-    // Playbook H2 section cohesion warning (<25 lines).
-    if note.body.contains("## ") {
-        for sec in section::parse_sections(&note.body) {
-            if sec.line_count < MIN_SECTION_LINES {
-                push(
-                    Warning,
-                    "thin section",
-                    format!(
-                        "section #{} has {} lines; merge thin playbook sections (< {MIN_SECTION_LINES} lines)",
-                        sec.slug, sec.line_count
-                    ),
-                );
-            }
-        }
     }
 
     // Mega-line hygiene warning (>400 chars outside code fences and Markdown tables).
@@ -373,6 +356,30 @@ impl StoreChecker {
         note: &Note,
         issues: &mut Vec<Issue>,
     ) {
+        self.check_note_with_policy(
+            root,
+            id,
+            path,
+            text,
+            note,
+            &sig::VerifyPolicy::system(),
+            issues,
+        );
+    }
+
+    /// Check one note's cross-links, duplication, glossary, amendments, and
+    /// immutable `.sig` sidecar under an explicit `VerifyPolicy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_note_with_policy(
+        &mut self,
+        root: &Path,
+        id: &str,
+        path: &Path,
+        text: &str,
+        note: &Note,
+        policy: &sig::VerifyPolicy<'_>,
+        issues: &mut Vec<Issue>,
+    ) {
         if note.body.contains('#') {
             check_cross_links_note(
                 root,
@@ -416,13 +423,32 @@ impl StoreChecker {
         if !self.glossary.is_empty() && status != Some("superseded") {
             check_glossary_note(id, text, note, &self.glossary, issues);
         }
+        crate::amend::check_note_links(root, id, note, issues);
         if note.is_immutable() {
-            check_immutable_sidecar_note(root, id, path, issues);
+            check_immutable_sidecar_note(id, path, policy, issues);
         }
     }
 
-    /// Emit aggregate store-wide checks (such as fixed-rule byte budget).
+    /// Emit aggregate store-wide checks (fixed-rule byte budget, ignored
+    /// per-project signers files).
     pub fn finish(&self, root: &Path, issues: &mut Vec<Issue>) {
+        if self.checks_shared_budget {
+            for ignored in crate::sig_os::ignored_project_signers(root) {
+                let target = crate::sig_os::user_signers_file()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<home>/.config/sigillum/allowed_signers".to_string());
+                push_issue(
+                    issues,
+                    "allowed_signers",
+                    Severity::Warning,
+                    "ignored project signers",
+                    format!(
+                        "{} is no longer read; your signers file lives at {target}",
+                        ignored.display()
+                    ),
+                );
+            }
+        }
         if !self.checks_shared_budget {
             return;
         }
@@ -709,26 +735,57 @@ pub fn contains_term_ci(line: &str, term: &str) -> bool {
     false
 }
 
-fn check_immutable_sidecar_note(root: &Path, id: &str, path: &Path, issues: &mut Vec<Issue>) {
+fn check_immutable_sidecar_note(
+    id: &str,
+    path: &Path,
+    policy: &sig::VerifyPolicy<'_>,
+    issues: &mut Vec<Issue>,
+) {
     let sig_path = sig::sidecar_sig_path(path);
-    if !sig_path.exists() {
+    if fs::symlink_metadata(&sig_path).is_err() {
         return;
     }
-    let Some(signers) = store::allowed_signers_for(root, id) else {
+    let signers = match policy.signers {
+        Some(p) => p.to_path_buf(),
+        None => match crate::sig_os::user_signers_file() {
+            Some(p) => p,
+            None => {
+                push_issue(
+                    issues,
+                    id,
+                    Severity::Error,
+                    "immutable signature",
+                    "has .sig sidecar but account has no home directory on record for the signers file".into(),
+                );
+                return;
+            }
+        },
+    };
+    let state = crate::sig_os::signers_file_state(Some(&signers));
+    if state != "present" {
         push_issue(
             issues,
             id,
-            Severity::Warning,
+            Severity::Error,
             "immutable signature",
-            "has .sig sidecar but allowed_signers is missing".into(),
+            format!(
+                "has .sig sidecar but signers file {} is {state}",
+                signers.display()
+            ),
         );
         return;
+    }
+    let res = match policy.verifier {
+        Some(verifier) => {
+            sig::verify_detached_with(path, &sig_path, &signers, sig::DEFAULT_NAMESPACE, verifier)
+        }
+        None => sig::verify_detached(path, &sig_path, &signers, sig::DEFAULT_NAMESPACE),
     };
-    if let Err(err) = sig::verify_detached(path, &sig_path, &signers, sig::DEFAULT_NAMESPACE) {
+    if let Err(err) = res {
         push_issue(
             issues,
             id,
-            Severity::Warning,
+            Severity::Error,
             "immutable signature",
             format!("signature verification failed: {}", err.message),
         );

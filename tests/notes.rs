@@ -293,25 +293,39 @@ fn new_validates_and_reads_stdin() {
     ])
     .2
     .contains("kind must be"));
-    // On a large Rust workspace, summaries of 101-200 characters cost
-    // lanes retries under 1.3.0.
+    // Over-long and multiline summaries fit with a warning and keep the full text in the body.
     let long = "y".repeat(201);
-    assert_eq!(
-        run(&["new", "x", "--kind", "decision", "--summary", &long, "--body", "b"]).2,
-        "relatum: summary is 201 characters; the limit is 200. Shorten it and put the detail in the body\n"
-    );
-    assert!(run(&[
+    let (code, _, err) = run(&[
         "new",
-        "x",
+        "fitted-long",
+        "--kind",
+        "decision",
+        "--summary",
+        &long,
+        "--body",
+        "b",
+        "--author",
+        "p",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("warning: summary was 201 characters (the limit is 200)"),
+        "{err}"
+    );
+    let (code, _, err) = run(&[
+        "new",
+        "fitted-lines",
         "--kind",
         "decision",
         "--summary",
         "one\ntwo",
         "--body",
-        "b"
-    ])
-    .2
-    .contains("summary must be one line"));
+        "b",
+        "--author",
+        "p",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("warning: summary had 2 lines"), "{err}");
     let most = "y".repeat(200);
     let (code, _, err) = run(&[
         "new",

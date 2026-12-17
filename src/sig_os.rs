@@ -1,0 +1,378 @@
+//! OS-level trust discovery for immutable-note verification.
+//!
+//! Resolves the account's signers file (`<os-account-home>/.config/sigillum/allowed_signers`)
+//! and the system `ssh-keygen` binary by absolute path without reading `HOME`,
+//! `USERPROFILE`, `PATH`, `SystemRoot`, `ProgramData`, or `SIGILLUM_BIN`.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+/// Strip Windows verbatim prefixes (`\\?\`, `//?/`, and case-insensitive
+/// `\\?\UNC\` / `//?/UNC/`) so paths handed to `ssh-keygen` work with both
+/// Windows OpenSSH and Git's `ssh-keygen`.
+pub fn plain_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        let bytes = text.as_bytes();
+        if bytes.len() >= 8
+            && (bytes.starts_with(br"\\?\") || bytes.starts_with(b"//?/"))
+            && bytes[4..8].eq_ignore_ascii_case(b"unc\\")
+        {
+            return PathBuf::from(format!(r"\\{}", &text[8..]));
+        }
+        if bytes.len() >= 8
+            && (bytes.starts_with(br"\\?\") || bytes.starts_with(b"//?/"))
+            && bytes[4..8].eq_ignore_ascii_case(b"unc/")
+        {
+            return PathBuf::from(format!(r"\\{}", &text[8..]));
+        }
+        if let Some(rest) = text
+            .strip_prefix(r"\\?\")
+            .or_else(|| text.strip_prefix("//?/"))
+        {
+            return PathBuf::from(rest);
+        }
+        path.to_path_buf()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Home directory the operating system records for the current account,
+/// ignoring `HOME` and `USERPROFILE`. Returns `None` when none is recorded or
+/// the recorded path is not absolute.
+pub fn os_account_home() -> Option<PathBuf> {
+    let home = os_account_home_raw()?;
+    let home = plain_path(&home);
+    home.is_absolute().then_some(home)
+}
+
+/// User-level signers file: `<os-account-home>/.config/sigillum/allowed_signers`.
+pub fn user_signers_file() -> Option<PathBuf> {
+    os_account_home().map(|home| {
+        home.join(".config")
+            .join("sigillum")
+            .join("allowed_signers")
+    })
+}
+
+/// Inspect a signers file path for `ready --json`:
+/// `"present"`, `"missing"`, or `"unusable: <why>"`.
+pub fn signers_file_state(path: Option<&Path>) -> String {
+    let Some(path) = path else {
+        return "unusable: account has no home directory on record".to_string();
+    };
+    if let Some(why) = symlink_parent_reason(path) {
+        return format!("unusable: {why}");
+    }
+    match fs::symlink_metadata(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => "missing".to_string(),
+        Err(err) => format!("unusable: {err}"),
+        Ok(meta) if meta.file_type().is_symlink() => "unusable: symlink".to_string(),
+        Ok(meta) if !meta.is_file() => "unusable: not a regular file".to_string(),
+        Ok(_) => match fs::File::open(path) {
+            Ok(_) => "present".to_string(),
+            Err(err) => format!("unusable: {err}"),
+        },
+    }
+}
+
+/// Check whether the signers file's `.config/sigillum` parent directory itself
+/// is a symlink (rejects swapping the directory under the filename).
+pub fn symlink_parent_reason(signers_path: &Path) -> Option<&'static str> {
+    if let Some(parent) = signers_path.parent() {
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Some("parent directory is a symlink");
+            }
+        }
+    }
+    None
+}
+
+/// Trusted system `ssh-keygen` binary by absolute path. Never reads `PATH` or
+/// `SIGILLUM_BIN`.
+pub fn system_verifier() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let sys_dir = windows_system_directory()?;
+        let mut candidates = vec![sys_dir.join("OpenSSH").join("ssh-keygen.exe")];
+        if let Some(drive) = windows_drive_prefix(&sys_dir) {
+            candidates.push(PathBuf::from(format!(
+                r"{drive}\Program Files\Git\usr\bin\ssh-keygen.exe"
+            )));
+        }
+        for candidate in candidates {
+            if let Ok(meta) = fs::symlink_metadata(&candidate) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    return Some(plain_path(&candidate));
+                }
+            }
+        }
+        None
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        const CANDIDATES: &[&str] = &[
+            "/usr/bin/ssh-keygen",
+            "/bin/ssh-keygen",
+            "/usr/local/bin/ssh-keygen",
+            "/run/current-system/sw/bin/ssh-keygen",
+        ];
+        for cand in CANDIDATES {
+            let path = Path::new(cand);
+            let Ok(lmeta) = fs::symlink_metadata(path) else {
+                continue;
+            };
+            if lmeta.file_type().is_symlink() && lmeta.uid() != 0 {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(path) else {
+                continue;
+            };
+            if meta.is_file() && meta.uid() == 0 && (meta.mode() & 0o022) == 0 {
+                return Some(path.to_path_buf());
+            }
+        }
+        None
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
+/// Minimal environment passed to `ssh-keygen` after `.env_clear()`.
+/// On Windows, System32 `ssh-keygen` exits 255 without `ProgramData`; both
+/// `SystemRoot` and `ProgramData` are derived from `GetSystemDirectoryW`,
+/// never from the process environment.
+pub fn verifier_env() -> Vec<(&'static str, OsString)> {
+    #[cfg(windows)]
+    {
+        let mut vars = Vec::new();
+        if let Some(sys_dir) = windows_system_directory() {
+            if let Some(sys_root) = sys_dir.parent() {
+                vars.push(("SystemRoot", plain_path(sys_root).into_os_string()));
+            }
+            if let Some(drive) = windows_drive_prefix(&sys_dir) {
+                vars.push((
+                    "ProgramData",
+                    OsString::from(format!(r"{drive}\ProgramData")),
+                ));
+            }
+        }
+        vars
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Any per-project `allowed_signers` files (`.swarmnotes/allowed_signers`,
+/// shared tier `allowed_signers`, or `<project>/.agent/allowed_signers`) that
+/// are now ignored in favor of the user-level signers file.
+pub fn ignored_project_signers(root: &Path) -> Vec<PathBuf> {
+    let mut candidates = vec![root.join("allowed_signers")];
+    if let Some(tier) = crate::store::shared_tier(root) {
+        candidates.push(tier.store_dir.join("allowed_signers"));
+    }
+    if let Some(project) = root.parent() {
+        candidates.push(project.join(".agent").join("allowed_signers"));
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in candidates {
+        if fs::symlink_metadata(&path).is_ok() {
+            let shown = plain_path(&path);
+            let dup = out.iter().any(|seen| same_file_path(seen, &shown));
+            if !dup {
+                out.push(shown);
+            }
+        }
+    }
+    out
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    let left = fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let right = fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    #[cfg(windows)]
+    {
+        left.to_string_lossy().to_ascii_lowercase() == right.to_string_lossy().to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+#[cfg(windows)]
+fn windows_drive_prefix(path: &Path) -> Option<String> {
+    let text = plain_path(path).to_string_lossy().into_owned();
+    let bytes = text.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(text[..2].to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_system_directory() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    extern "system" {
+        fn GetSystemDirectoryW(buf: *mut u16, size: u32) -> u32;
+    }
+    let needed = unsafe { GetSystemDirectoryW(std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize + 1];
+    let written = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) };
+    if written == 0 || written as usize >= buf.len() {
+        return None;
+    }
+    let path = PathBuf::from(OsString::from_wide(&buf[..written as usize]));
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(windows)]
+fn os_account_home_raw() -> Option<PathBuf> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+    const TOKEN_QUERY: u32 = 0x0008;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process: *mut c_void,
+            desired_access: u32,
+            token: *mut *mut c_void,
+        ) -> i32;
+    }
+    #[link(name = "userenv")]
+    extern "system" {
+        fn GetUserProfileDirectoryW(
+            token: *mut c_void,
+            profile_dir: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+    }
+    let mut token: *mut c_void = std::ptr::null_mut();
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if opened == 0 || token.is_null() {
+        return None;
+    }
+    let mut size: u32 = 0;
+    unsafe {
+        GetUserProfileDirectoryW(token, std::ptr::null_mut(), &mut size);
+    }
+    let result = if size > 0 {
+        let mut buf = vec![0u16; size as usize];
+        let ok = unsafe { GetUserProfileDirectoryW(token, buf.as_mut_ptr(), &mut size) };
+        if ok != 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            (len > 0).then(|| PathBuf::from(OsString::from_wide(&buf[..len])))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    unsafe {
+        CloseHandle(token);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn os_account_home_raw() -> Option<PathBuf> {
+    use std::ffi::{c_char, CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    struct Passwd {
+        pw_name: *mut c_char,
+        pw_passwd: *mut c_char,
+        pw_uid: u32,
+        pw_gid: u32,
+        pw_change: isize,
+        pw_class: *mut c_char,
+        pw_gecos: *mut c_char,
+        pw_dir: *mut c_char,
+        pw_shell: *mut c_char,
+        pw_expire: isize,
+    }
+    #[cfg(not(target_os = "macos"))]
+    #[repr(C)]
+    struct Passwd {
+        pw_name: *mut c_char,
+        pw_passwd: *mut c_char,
+        pw_uid: u32,
+        pw_gid: u32,
+        pw_gecos: *mut c_char,
+        pw_dir: *mut c_char,
+        pw_shell: *mut c_char,
+    }
+    extern "C" {
+        fn getuid() -> u32;
+        fn getpwuid_r(
+            uid: u32,
+            pwd: *mut Passwd,
+            buf: *mut c_char,
+            buflen: usize,
+            result: *mut *mut Passwd,
+        ) -> i32;
+    }
+    const ERANGE: i32 = 34;
+    let uid = unsafe { getuid() };
+    let mut cap = 4096usize;
+    while cap <= 1024 * 1024 {
+        let mut pwd = std::mem::MaybeUninit::<Passwd>::zeroed();
+        let mut buf = vec![0u8; cap];
+        let mut result: *mut Passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            if result.is_null() {
+                return None;
+            }
+            let dir_ptr = unsafe { (*result).pw_dir };
+            if dir_ptr.is_null() {
+                return None;
+            }
+            let bytes = unsafe { CStr::from_ptr(dir_ptr) }.to_bytes();
+            if bytes.is_empty() {
+                return None;
+            }
+            return Some(PathBuf::from(OsStr::from_bytes(bytes)));
+        }
+        if rc != ERANGE {
+            return None;
+        }
+        cap *= 2;
+    }
+    None
+}
+
+#[cfg(not(any(windows, unix)))]
+fn os_account_home_raw() -> Option<PathBuf> {
+    None
+}

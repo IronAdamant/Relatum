@@ -39,7 +39,7 @@ The helper reads only the notes listed (or just the exact `#section` it needs), 
 
 ## Technical Reference
 
-> **AI coding agents:** Read [AGENTS.md](AGENTS.md) for the single-file repository guide, module map, hard invariants, Section 2 schemas, and exact build/test commands. To teach agents in *your* project the Relatum protocol, copy [AGENTS.snippet.md](AGENTS.snippet.md) into your `AGENTS.md` / `CLAUDE.md` or install [skills/relatum/SKILL.md](skills/relatum/SKILL.md).
+> **AI coding agents:** Read [AGENTS.md](AGENTS.md) for the single-file repository guide, module map, hard invariants, schemas, and exact build/test commands. To teach agents in *your* project the Relatum protocol, copy [AGENTS.snippet.md](AGENTS.snippet.md) into your `AGENTS.md` / `CLAUDE.md` or install [skills/relatum/SKILL.md](skills/relatum/SKILL.md).
 
 ### Architecture & Zero-Dependency Guarantee
 
@@ -59,36 +59,39 @@ Both surfaces operate directly over plain markdown files in `.swarmnotes/` (reso
   net/client/timeout-bug.md      <- written back by a child in scope net/client
 ```
 
-- **Note structure:** Markdown with YAML-style frontmatter (`kind`, `summary`, `author`, `updated`, `tags`, plus optional `status`, `superseded_by`, `source`, `source_stamp`, `use_for`, `do_not_use_for`, `route_to`, `immutable`). ID = relative path without `.md`.
-- **Kinds:** Parent rules (`decision`, `constraint`, `convention`, `context`, `format`), child outputs (`finding`, `attempt`), and append-only running records (`log`, appended with `append` and paged with `--last N` / `last: N`, no word limit).
-- **Summaries & atomicity:** Summaries are one line (`<= 200` chars); bodies target `<= 300` words (except `log`). Every write lands atomically via temp-file rename; Windows reads retry briefly on concurrent replacement. Creating a note never overwrites an existing ID; use `supersede` (or `--supersedes` / `supersedes` on `new`) to replace a note while `get` follows `superseded_by` (up to 32 hops; `include_superseded` returns the delta chain).
+- **Note structure:** Markdown with YAML-style frontmatter (`kind`, `summary`, `author`, `updated`, `tags`, plus optional `status`, `superseded_by`, `amends`, `amended_by`, `source`, `source_stamp`, `use_for`, `do_not_use_for`, `route_to`, `immutable`). ID = relative path without `.md`.
+- **Kinds:** Parent rules (`decision`, `constraint`, `convention`, `context`, `format`), child outputs (`finding`, `attempt`), and append-only running records (`log`, created automatically on its first `append` and paged with `--last N` / `last: N`, no word limit).
+- **Summaries, amendments & atomicity:** Summaries are one line (`<= 200` chars); bodies target `<= 300` words (except `log`). When `new` receives an over-long or multiline summary, it trims the summary to fit with a warning and keeps the full text as the first paragraph of the body so nothing is lost. Every write lands atomically via temp-file rename; Windows reads retry briefly on concurrent replacement. Creating a note never overwrites an existing ID; use `supersede` (or `--supersedes` / `supersedes` on `new`) to replace a note while `get` follows `superseded_by` (up to 32 hops; `include_superseded` returns the delta chain), or use `amends` (`--amends`) on `new`/`edit` to link a newer amendment so `get` of the older note displays `amended by <id>: <summary>` at the top.
 - **Unknown frontmatter preservation:** Unknown keys, comments, and blank lines in frontmatter are preserved verbatim and in place on rewrites (lint warning only, never load-blocking).
 - **Sigillum stamps (`sha256-c1`):** Computed on read/write using an unedited embedded copy of Sigillum's `src/sigillum_core.rs` (never stored in the file). Pin briefs as `id@sha256-c1:...` or pass `expect`: if the note drifted since briefing, `get` returns `changed_since_brief: true`. Promoted notes from Libellus carry `source` (`libellus:<agent>/<id>`) and `source_stamp`, both validated by `check`.
-- **Exclusions & readiness:** Ignore working directories via `.swarmnotes/.relatumignore` or `.not-notes` marker files. Names starting with `.` are never notes. `relatum ready --json` reports store readiness (`ready`, `missing`, `damaged`) for hosts such as Mem-Harness.
+- **Exclusions & readiness:** Ignore working directories via `.swarmnotes/.relatumignore` or `.not-notes` marker files. Names starting with `.` are never notes. `relatum ready --json` reports store readiness (`ready`, `missing`, `damaged`), `signers_file`, `signers_file_state`, and `verifier` for hosts such as Mem-Harness.
 
-### What's New in `v1.8.0` (Section 2 Evolution)
+### Features & Security Model
 
 1. **Heading-anchored section paging (`<id>#<slug>` and `<id>#<slug>@<stamp>`):**
-   - `relatum get` and `relatum_get` resolve H2 (`## `) headings outside fenced code blocks by deterministic GitHub-style kebab-case slugs (with `-1`, `-2` disambiguation on duplicates).
+   - `relatum get` and `relatum_get` resolve H2 (`## `) headings outside fenced code blocks by deterministic GitHub-style kebab-case slugs (with `-1`, `-2` disambiguation on duplicates), returning `available_sections` (array of slugs) while keeping `sections` strictly an integer count on logs.
    - Composes cleanly with stamp pinning (`net/playbook#retries@sha256-c1:...`) so agents read one section while still verifying whole-note integrity.
-2. **Negative-trigger routing frontmatter:**
-   - First-class keys `use_for`, `do_not_use_for`, and `route_to` (non-empty string or inline list) surfaced in `ls` / `relatum_ls` rows and searchable via `relatum search`, validated by `check`.
-3. **Section 2 store hygiene lints (`relatum check` / `relatum_check`):**
-   - Thin playbook H2 section warning (`< 25` lines on non-log, non-superseded notes).
-   - 100% `<id>#<slug>` cross-link verification (error on broken target note or unknown section slug).
+2. **Amendments (`amends` / `amended_by`) & negative-trigger routing:**
+   - Writing `amends: <older id>` in `new` or `edit` adds `amended_by: <new id>` on the older note in the same call (refusing `immutable: true` targets). `get` shows `amended by <id>: <summary>` at the top of the older note; `check` flags dangling amendments as errors.
+   - First-class routing keys `use_for`, `do_not_use_for`, and `route_to` (non-empty string or inline list) surface in `ls` / `relatum_ls` rows and `relatum search`, validated by `check`.
+3. **Store hygiene lints (`relatum check` / `relatum_check`):**
+   - 100% `<id>#<slug>` cross-link verification (error on broken target note or unknown section slug) and dangling amendment errors.
    - 3NF duplication check: 8-gram word Jaccard overlap (`>= 0.05`) flagging `_shared/*` copy-paste into task scopes.
-   - Mega-line prose warning (`> 400` chars outside code fences and Markdown tables).
+   - Mega-line prose warning (`> 400` chars outside code fences and Markdown tables). Short H2 sections are not warnings.
    - Fixed-rule brief-floor budget check via `.budget` (`max_fixed_rule_bytes`) or `RELATUM_MAX_FIXED_RULE_BYTES`.
    - Retired-synonym enforcement via optional `.glossary` file reporting exact `id:line`.
-   - Detached signature sidecar verification (`<note>.md.sig`) for `immutable: true` notes.
-4. **Two-tier durability split & `#153` read-side non-creation:**
+   - Detached signature sidecar verification (`<note>.md.sig`) for `immutable: true` notes (errors — exits 1 — on missing/unusable signers or failed verification).
+4. **Two-tier durability split & read-side non-creation:**
    - Combine a Git-tracked durable `.swarmnotes/_shared/` tier with an external `$SWARMNOTES_DIR` scratch store (or explicit `SWARMNOTES_SHARED_DIR`).
-   - All read-side operations (`ls`, `get`, `search`, `check`, `ready`, MCP reads) strictly avoid creating `.swarmnotes/` or any files on untouched repositories (`#153`).
-5. **`immutable: true` lock with store-pinned trust anchor:**
-   - Autonomous edits, supersedes, and log appends to `immutable: true` notes fail closed across all MCP calls and plain CLI calls.
-   - Human operators unlock via CLI `relatum edit` / `relatum append` with `--sig <file>` (and optional `--namespace`, default `sigillum`), verified strictly against the store's canonical `allowed_signers` file (symlinked or mismatched `--signers` paths are rejected fail-closed; delegates to `sigillum verify-sig` or falls back directly to OS `ssh-keygen -Y` over `sha256-c1` canonical bytes).
+   - All read-side operations (`ls`, `get`, `search`, `check`, `ready`, MCP reads) strictly avoid creating `.swarmnotes/` or any files on untouched repositories.
+5. **`immutable: true` lock & honest threat model:**
+   - Autonomous edits, supersedes, amends, and log appends to `immutable: true` notes fail closed across all MCP calls and plain CLI calls.
+   - Human operators unlock via CLI `relatum edit` / `relatum supersede` / `relatum append` with `--sig <unlock.sig>` (default namespace `relatum-unlock`). The signature must cover a replay-proof unlock payload naming the action, note id, current `sha256-c1` stamp (`before`), and exact new `sha256-c1` stamp (`after`), so replaying the note's `.md.sig` sidecar, swapping content, reusing a signature on another note/action, or replaying after a change all fail.
+   - **Your signers file:** `<os-account-home>/.config/sigillum/allowed_signers` (OpenSSH `allowed_signers` format, regular file, symlinks rejected). The home directory comes from the OS account record (`GetUserProfileDirectoryW` / `getpwuid_r`), ignoring `HOME` and `USERPROFILE`. Per-project `allowed_signers` files are never read (warned once in `check` / `ready`).
+   - **Verifier:** System `ssh-keygen` invoked by absolute path (`<GetSystemDirectoryW>\OpenSSH\ssh-keygen.exe` or Git's `ssh-keygen.exe` on Windows; root-owned, non-group/world-writable system paths on Unix) with a cleared environment (only `SystemRoot` and `ProgramData` derived from the system directory on Windows) and plain (non-`\\?\`) paths. `PATH` and `SIGILLUM_BIN` are never used.
+   - **Threat-model limits:** An agent with unrestricted shell access can still edit files on disk directly, delete a `.sig` sidecar, or run another program. The lock guarantees that the installed `relatum` and `relatum-mcp` binaries cannot be tricked into modifying an immutable note regardless of CLI arguments, environment variables, or store contents; the host harness's protected-files gate is what guards `~/.config/sigillum/allowed_signers` and immutable note files against direct shell writes.
 6. **CLI parity (`relatum edit`, `relatum search`) & AGY `GEMINI.md` fallback:**
-   - Full CLI support for `relatum edit` (with `--author`, `--summary`, `--body`, `--tags`, `--sig`, `--signers`, `--namespace`) and `relatum search` (ranked text search across IDs, summaries, tags, routing keys, and bodies with `--scope`, `--kind`, `--tag`, `--all`, `--limit`, `--json`).
+   - Full CLI support for `relatum edit` (with `--author`, `--summary`, `--body`, `--tags`, `--amends`, `--sig`, `--signers`, `--namespace`) and `relatum search` (ranked text search across IDs, summaries, tags, routing keys, and bodies with `--scope`, `--kind`, `--tag`, `--all`, `--limit`, `--json`).
    - MCP `agent-tools` group config reads `AGENTS.md` first and falls back cleanly to `GEMINI.md` for Antigravity (AGY) workspaces.
 
 ### Install
@@ -208,16 +211,25 @@ relatum get net/playbook#retries@sha256-c1:... --stamp
 # Search across ids, summaries, tags, routing metadata, and bodies
 relatum search "backoff" --scope net --json
 
-# Edit in place (or unlock an immutable note with human-signed OpenSSH sig)
+# Edit in place (or unlock an immutable note with a replay-proof OpenSSH unlock sig)
 relatum edit net/retry-decision --author parent --summary "Exponential backoff, max 6 attempts"
+# Unlock payload (signed with: ssh-keygen -Y sign -f <key> -n relatum-unlock unlock.txt):
+#   relatum-unlock-v1
+#   action: edit
+#   id: _shared/kernel-rule
+#   before: sha256-c1:<old>
+#   after: sha256-c1:<new>
 relatum edit _shared/kernel-rule --author parent --body "Updated policy" \
-  --sig .swarmnotes/_shared/kernel-rule.md.sig
+  --sig unlock.txt.sig
 
-# Listing, superseding, batch writes, logs, and lint
+# Listing, superseding, amending, batch writes, logs, and lint
 relatum ls net --bodies --since 2026-11-06
 relatum new net/retry-v2 --kind decision --author parent \
   --summary "Max 6 attempts" --body "Upstream raised its limit." \
   --supersedes net/retry-decision
+relatum new net/retry-note --kind decision --author parent \
+  --summary "Exception for health probes" --body "Health probes retry once." \
+  --amends net/retry-v2
 relatum append net/lane-log --heading "Retry limit raised" --body "Updated client."
 relatum get net/lane-log --last 2
 echo '[{"id": "net/api", "kind": "context", "summary": "Client API",

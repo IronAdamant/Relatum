@@ -1,22 +1,27 @@
-//! Detached cryptographic signature verification for `immutable: true` kernel
-//! notes (Contract 2 & Contract 6 §4).
+//! Detached cryptographic signature verification for `immutable: true` notes.
 //!
-//! Standalone-first (Sigillum `docs/WIRING.md` Rule 1): tries `sigillum
-//! verify-sig` (`SIGILLUM_BIN` override or `sigillum` on `PATH`), falling back
-//! directly to `ssh-keygen -Y find-principals` + `ssh-keygen -Y verify` over
-//! embedded `sigillum_core::canonicalise(..., Scheme::C1)` bytes when
-//! `sigillum` is absent or lacks `verify-sig`. Fails closed on any missing
-//! tool, symlink, invalid signature, wrong namespace, or untrusted signer.
+//! Uses only the user-level signers file (`<os-account-home>/.config/sigillum/allowed_signers`)
+//! and the system `ssh-keygen` binary by absolute path with a cleared
+//! environment. Never reads `PATH`, `HOME`, `USERPROFILE`, `SIGILLUM_BIN`, or
+//! per-project `allowed_signers` files.
+//!
+//! Unlock signatures sign a replay-proof payload covering the action
+//! (`edit` / `supersede` / `append`), the note id, the note's `sha256-c1`
+//! stamp before the change, and the exact `sha256-c1` stamp after the change
+//! (default namespace `relatum-unlock`).
 
 use crate::error::{NoteError, NoteResult};
-use crate::json::{self, Value};
+use crate::sig_os;
 use crate::sigillum_core::{canonicalise, Scheme};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Signing namespace for detached `<note>.md.sig` sidecar verification.
 pub const DEFAULT_NAMESPACE: &str = "sigillum";
+/// Signing namespace for replay-proof immutable unlock signatures.
+pub const UNLOCK_NAMESPACE: &str = "relatum-unlock";
 
 /// CLI unlock material passed via `--sig`, optional `--signers`, and optional `--namespace`.
 #[derive(Debug, Clone)]
@@ -24,6 +29,25 @@ pub struct Unlock<'a> {
     pub sig: &'a Path,
     pub signers: Option<&'a Path>,
     pub namespace: &'a str,
+}
+
+/// Explicit signers file and verifier paths for library callers (such as tests).
+/// Production CLI/MCP entrypoints always use `VerifyPolicy::system()` with no
+/// environment or flag override.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VerifyPolicy<'a> {
+    pub signers: Option<&'a Path>,
+    pub verifier: Option<&'a Path>,
+}
+
+impl VerifyPolicy<'_> {
+    /// Production policy: OS-account signers file and trusted system `ssh-keygen`.
+    pub fn system() -> Self {
+        Self {
+            signers: None,
+            verifier: None,
+        }
+    }
 }
 
 /// Successful signature verification metadata.
@@ -40,21 +64,50 @@ pub fn immutable_refusal(note_id: &str) -> NoteError {
     ))
 }
 
-/// Enforce the `immutable: true` lock on `note_id` before any mutation.
-///
-/// - When `note` does not have `immutable: true`, returns `Ok(None)`.
-/// - When `unlock` is `None` (all MCP calls, and CLI calls without `--sig`),
-///   fails closed with `immutable_refusal`.
-/// - When `unlock` is `Some`, pins verification strictly to the store's
-///   canonical `<store>/allowed_signers` trust anchor (rejecting missing,
-///   symlinked, or caller-overridden `--signers` paths) and verifies the
-///   detached signature over `note_path` via Contract 2.
-pub fn check_immutable_write(
-    root: &Path,
+/// Replay-proof unlock payload signed by a human before editing, superseding,
+/// or appending to an `immutable: true` note.
+pub fn unlock_payload(
+    action: &str,
     note_id: &str,
-    note_path: &Path,
+    before_stamp: &str,
+    after_stamp: &str,
+) -> String {
+    format!(
+        "relatum-unlock-v1\naction: {action}\nid: {note_id}\nbefore: {before_stamp}\nafter: {after_stamp}\n"
+    )
+}
+
+/// Enforce the `immutable: true` lock on `note_id` using the system signers
+/// file and system `ssh-keygen`.
+pub fn check_immutable_write(
+    note_id: &str,
+    action: &str,
+    before_stamp: &str,
+    after_stamp: &str,
     is_immutable: bool,
     unlock: Option<&Unlock<'_>>,
+) -> NoteResult<Option<VerifiedSig>> {
+    check_immutable_write_with(
+        note_id,
+        action,
+        before_stamp,
+        after_stamp,
+        is_immutable,
+        unlock,
+        &VerifyPolicy::system(),
+    )
+}
+
+/// Enforce the `immutable: true` lock with an explicit `VerifyPolicy` (used by
+/// library callers and tests; never wired to CLI flags or env vars).
+pub fn check_immutable_write_with(
+    note_id: &str,
+    action: &str,
+    before_stamp: &str,
+    after_stamp: &str,
+    is_immutable: bool,
+    unlock: Option<&Unlock<'_>>,
+    policy: &VerifyPolicy<'_>,
 ) -> NoteResult<Option<VerifiedSig>> {
     if !is_immutable {
         return Ok(None);
@@ -62,72 +115,103 @@ pub fn check_immutable_write(
     let Some(unlock) = unlock else {
         return Err(immutable_refusal(note_id));
     };
-    let trusted_signers = resolve_trusted_signers(root, note_id, unlock.signers)?;
-    let verified = verify_detached(note_path, unlock.sig, &trusted_signers, unlock.namespace)
-        .map_err(|err| {
-            NoteError::new(format!(
-                "note {note_id} is immutable and signature verification failed: {}",
-                err.message
-            ))
-        })?;
-    Ok(Some(verified))
-}
-
-fn resolve_trusted_signers(
-    root: &Path,
-    note_id: &str,
-    requested_signers: Option<&Path>,
-) -> NoteResult<PathBuf> {
-    let Some(trusted) = crate::store::allowed_signers_for(root, note_id) else {
-        return Err(NoteError::new(format!(
-            "note {note_id} is immutable: store has no trusted allowed_signers; immutable unlock must use the store's trusted allowed_signers"
-        )));
-    };
-    require_regular_file(&trusted, "allowed_signers file").map_err(|err| {
+    let trusted_signers = resolve_trusted_signers(note_id, unlock.signers, policy.signers)?;
+    let verifier = resolve_verifier(policy.verifier)?;
+    let payload = unlock_payload(action, note_id, before_stamp, after_stamp);
+    let verified = verify_bytes_with_ssh_keygen(
+        &verifier,
+        payload.as_bytes(),
+        unlock.sig,
+        &trusted_signers,
+        unlock.namespace,
+    )
+    .map_err(|err| {
         NoteError::new(format!(
             "note {note_id} is immutable and signature verification failed: {}",
             err.message
+        ))
+    })?;
+    Ok(Some(verified))
+}
+
+fn resolve_verifier(override_verifier: Option<&Path>) -> NoteResult<PathBuf> {
+    let verifier = match override_verifier {
+        Some(path) => path.to_path_buf(),
+        None => sig_os::system_verifier().ok_or_else(|| {
+            NoteError::new(
+                "system ssh-keygen not found in trusted system locations; cannot verify signature",
+            )
+        })?,
+    };
+    Ok(sig_os::plain_path(&verifier))
+}
+
+fn resolve_trusted_signers(
+    note_id: &str,
+    requested_signers: Option<&Path>,
+    override_signers: Option<&Path>,
+) -> NoteResult<PathBuf> {
+    let trusted = match override_signers {
+        Some(path) => path.to_path_buf(),
+        None => sig_os::user_signers_file().ok_or_else(|| {
+            NoteError::new(format!(
+                "note {note_id} is immutable: account has no home directory on record for the signers file"
+            ))
+        })?,
+    };
+    if let Some(why) = sig_os::symlink_parent_reason(&trusted) {
+        return Err(NoteError::new(format!(
+            "note {note_id} is immutable and signature verification failed: signers file {}: {why}",
+            trusted.display()
+        )));
+    }
+    require_regular_file(&trusted, "signers file").map_err(|err| {
+        NoteError::new(format!(
+            "note {note_id} is immutable and signature verification failed: {} (expected your signers file at {})",
+            err.message,
+            trusted.display()
         ))
     })?;
     if let Some(requested) = requested_signers {
         match fs::symlink_metadata(requested) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(NoteError::new(format!(
-                    "immutable unlock must use the store's trusted allowed_signers ({} must not be a symlink)",
+                    "immutable unlock must use your signers file {} ({} must not be a symlink)",
+                    trusted.display(),
                     requested.display()
                 )));
             }
             Ok(meta) if meta.is_file() => {}
             _ => {
                 return Err(NoteError::new(format!(
-                    "immutable unlock must use the store's trusted allowed_signers ({} does not match {})",
-                    requested.display(),
-                    trusted.display()
+                    "immutable unlock must use your signers file {} ({} does not match)",
+                    trusted.display(),
+                    requested.display()
                 )));
             }
         }
         let canon_trusted = fs::canonicalize(&trusted).map_err(|err| {
             NoteError::new(format!(
-                "note {note_id} is immutable and signature verification failed: allowed_signers file {}: {err}",
+                "note {note_id} is immutable and signature verification failed: signers file {}: {err}",
                 trusted.display()
             ))
         })?;
         let canon_requested = fs::canonicalize(requested).map_err(|_| {
             NoteError::new(format!(
-                "immutable unlock must use the store's trusted allowed_signers ({} does not match {})",
-                requested.display(),
-                trusted.display()
+                "immutable unlock must use your signers file {} ({} does not match)",
+                trusted.display(),
+                requested.display()
             ))
         })?;
         if !same_canonical_path(&canon_trusted, &canon_requested) {
             return Err(NoteError::new(format!(
-                "immutable unlock must use the store's trusted allowed_signers ({} does not match {})",
-                requested.display(),
-                trusted.display()
+                "immutable unlock must use your signers file {} ({} does not match)",
+                trusted.display(),
+                requested.display()
             )));
         }
     }
-    Ok(trusted)
+    Ok(sig_os::plain_path(&trusted))
 }
 
 fn same_canonical_path(left: &Path, right: &Path) -> bool {
@@ -149,21 +233,163 @@ pub fn sidecar_sig_path(note_path: &Path) -> PathBuf {
 }
 
 /// Verify a detached OpenSSH signature `sig` against `target` using `signers`
-/// (`allowed_signers`) under `namespace` over `sha256-c1` canonical bytes.
+/// under `namespace` over `sha256-c1` canonical bytes, with the system
+/// `ssh-keygen` verifier.
 pub fn verify_detached(
     target: &Path,
     sig: &Path,
     signers: &Path,
     namespace: &str,
 ) -> NoteResult<VerifiedSig> {
-    validate_namespace(namespace)?;
-    require_regular_file(target, "target file")?;
-    require_regular_file(sig, "signature file")?;
-    require_regular_file(signers, "allowed_signers file")?;
+    let verifier = resolve_verifier(None)?;
+    verify_detached_with(target, sig, signers, namespace, &verifier)
+}
 
-    match try_sigillum(target, sig, signers, namespace)? {
-        SigillumOutcome::Verified(verified) => Ok(verified),
-        SigillumOutcome::Fallback => verify_with_ssh_keygen(target, sig, signers, namespace),
+/// `verify_detached` using an explicit `ssh-keygen` binary path.
+pub fn verify_detached_with(
+    target: &Path,
+    sig: &Path,
+    signers: &Path,
+    namespace: &str,
+    verifier: &Path,
+) -> NoteResult<VerifiedSig> {
+    require_regular_file(target, "target file")?;
+    let raw = fs::read(target)
+        .map_err(|err| NoteError::new(format!("read {}: {err}", target.display())))?;
+    let payload = canonicalise(&raw, Scheme::C1)
+        .map_err(|err| NoteError::new(format!("canonicalise {}: {err}", target.display())))?;
+    verify_bytes_with_ssh_keygen(verifier, &payload, sig, signers, namespace)
+}
+
+/// Verify detached signature `sig` over raw `payload` bytes using `verifier`
+/// (`ssh-keygen`) and `signers`, running with a cleared environment and plain
+/// (non-`\\?\`) paths.
+pub fn verify_bytes_with_ssh_keygen(
+    verifier: &Path,
+    payload: &[u8],
+    sig: &Path,
+    signers: &Path,
+    namespace: &str,
+) -> NoteResult<VerifiedSig> {
+    validate_namespace(namespace)?;
+    require_regular_file(sig, "signature file")?;
+    if let Some(why) = sig_os::symlink_parent_reason(signers) {
+        return Err(NoteError::new(format!(
+            "signers file {}: {why}",
+            signers.display()
+        )));
+    }
+    require_regular_file(signers, "signers file")?;
+
+    let verifier = sig_os::plain_path(verifier);
+    let signers_plain = sig_os::plain_path(signers);
+    let sig_plain = sig_os::plain_path(sig);
+    let env_vars = sig_os::verifier_env();
+
+    let find = Command::new(&verifier)
+        .env_clear()
+        .envs(env_vars.iter().map(|(k, v)| (*k, v)))
+        .arg("-Y")
+        .arg("find-principals")
+        .arg("-f")
+        .arg(&signers_plain)
+        .arg("-s")
+        .arg(&sig_plain)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| NoteError::new(format!("failed to run {}: {err}", verifier.display())))?;
+
+    if !find.status.success() {
+        let stderr = String::from_utf8_lossy(&find.stderr).trim().to_string();
+        let lower = stderr.to_ascii_lowercase();
+        let verifier_fault = find.status.code().is_some_and(|c| c != 1)
+            || lower.contains("fatal error")
+            || lower.contains("no such file")
+            || lower.contains("permission denied")
+            || lower.contains("could not open")
+            || lower.contains("cannot open");
+        if verifier_fault {
+            return Err(NoteError::new(format!(
+                "verifier {} failed (exit {}): {}",
+                verifier.display(),
+                find.status
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string()),
+                if stderr.is_empty() {
+                    "no output"
+                } else {
+                    stderr.as_str()
+                }
+            )));
+        }
+        if stderr.is_empty() {
+            return Err(NoteError::new("signer not trusted by signers file"));
+        }
+        return Err(NoteError::new(format!(
+            "signer not trusted by signers file: {stderr}"
+        )));
+    }
+    let principals: Vec<String> = String::from_utf8_lossy(&find.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    if principals.is_empty() {
+        return Err(NoteError::new("signer not trusted by signers file"));
+    }
+
+    let mut last_err = String::new();
+    for principal in principals {
+        let mut child = Command::new(&verifier)
+            .env_clear()
+            .envs(env_vars.iter().map(|(k, v)| (*k, v)))
+            .arg("-Y")
+            .arg("verify")
+            .arg("-f")
+            .arg(&signers_plain)
+            .arg("-I")
+            .arg(&principal)
+            .arg("-n")
+            .arg(namespace)
+            .arg("-s")
+            .arg(&sig_plain)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                NoteError::new(format!("failed to run {}: {err}", verifier.display()))
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload);
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|err| NoteError::new(format!("ssh-keygen wait failed: {err}")))?;
+        if out.status.success() {
+            return Ok(VerifiedSig {
+                principal,
+                backend: "ssh-keygen",
+            });
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !stderr.is_empty() {
+            last_err = stderr;
+        }
+    }
+
+    if last_err.is_empty() {
+        Err(NoteError::new(
+            "signature verification failed (wrong content, replayed signature, or wrong namespace)",
+        ))
+    } else {
+        Err(NoteError::new(format!(
+            "signature verification failed: {last_err}"
+        )))
     }
 }
 
@@ -196,189 +422,4 @@ fn require_regular_file(path: &Path, label: &str) -> NoteResult<()> {
         )));
     }
     Ok(())
-}
-
-enum SigillumOutcome {
-    Verified(VerifiedSig),
-    Fallback,
-}
-
-fn try_sigillum(
-    target: &Path,
-    sig: &Path,
-    signers: &Path,
-    namespace: &str,
-) -> NoteResult<SigillumOutcome> {
-    let bin = std::env::var("SIGILLUM_BIN")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "sigillum".to_string());
-    let output = match Command::new(&bin)
-        .arg("verify-sig")
-        .arg("--signers")
-        .arg(signers)
-        .arg("--sig")
-        .arg(sig)
-        .arg("--namespace")
-        .arg(namespace)
-        .arg("--json")
-        .arg(target)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(SigillumOutcome::Fallback),
-        Err(err) => {
-            return Err(NoteError::new(format!(
-                "failed to run {bin} verify-sig: {err}"
-            )))
-        }
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-
-    if output.status.success() {
-        let parsed = json::parse(&stdout).map_err(|_| {
-            NoteError::new(format!(
-                "sigillum verify-sig returned invalid JSON: {stdout}"
-            ))
-        })?;
-        if parsed.get("valid").and_then(Value::as_bool) == Some(true) {
-            let principal = parsed
-                .get("principal")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            return Ok(SigillumOutcome::Verified(VerifiedSig {
-                principal,
-                backend: "sigillum",
-            }));
-        }
-        let reason = parsed
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("signature invalid");
-        return Err(NoteError::new(reason));
-    }
-
-    // If an older sigillum (< 0.4.0) is on PATH and lacks `verify-sig`,
-    // stdout is not verify-sig JSON and exit code is 2: fall back to direct
-    // ssh-keygen -Y over embedded sigillum_core.rs.
-    if output.status.code() == Some(2) && json::parse(&stdout).is_err() {
-        let lower = stderr.to_ascii_lowercase();
-        if lower.contains("unknown")
-            || lower.contains("unexpected")
-            || lower.contains("unrecognized")
-            || lower.contains("usage:")
-        {
-            return Ok(SigillumOutcome::Fallback);
-        }
-    }
-
-    if let Ok(parsed) = json::parse(&stdout) {
-        if let Some(err) = parsed.get("error").and_then(Value::as_str) {
-            return Err(NoteError::new(err));
-        }
-    }
-    let detail = if !stderr.is_empty() {
-        stderr
-    } else if !stdout.is_empty() {
-        stdout
-    } else {
-        "sigillum verify-sig rejected signature".to_string()
-    };
-    Err(NoteError::new(detail))
-}
-
-fn verify_with_ssh_keygen(
-    target: &Path,
-    sig: &Path,
-    signers: &Path,
-    namespace: &str,
-) -> NoteResult<VerifiedSig> {
-    let raw = fs::read(target)
-        .map_err(|err| NoteError::new(format!("read {}: {err}", target.display())))?;
-    let payload = canonicalise(&raw, Scheme::C1)
-        .map_err(|err| NoteError::new(format!("canonicalise {}: {err}", target.display())))?;
-
-    let find = Command::new("ssh-keygen")
-        .arg("-Y")
-        .arg("find-principals")
-        .arg("-f")
-        .arg(signers)
-        .arg("-s")
-        .arg(sig)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                NoteError::new("ssh-keygen not found on PATH; cannot verify signature")
-            } else {
-                NoteError::new(format!("failed to run ssh-keygen: {err}"))
-            }
-        })?;
-
-    if !find.status.success() {
-        return Err(NoteError::new("signer not trusted by allowed_signers"));
-    }
-    let principals: Vec<String> = String::from_utf8_lossy(&find.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect();
-    if principals.is_empty() {
-        return Err(NoteError::new("signer not trusted by allowed_signers"));
-    }
-
-    let mut last_err = String::new();
-    for principal in principals {
-        let mut child = Command::new("ssh-keygen")
-            .arg("-Y")
-            .arg("verify")
-            .arg("-f")
-            .arg(signers)
-            .arg("-I")
-            .arg(&principal)
-            .arg("-n")
-            .arg(namespace)
-            .arg("-s")
-            .arg(sig)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| NoteError::new(format!("failed to run ssh-keygen: {err}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&payload);
-        }
-        let out = child
-            .wait_with_output()
-            .map_err(|err| NoteError::new(format!("ssh-keygen wait failed: {err}")))?;
-        if out.status.success() {
-            return Ok(VerifiedSig {
-                principal,
-                backend: "ssh-keygen",
-            });
-        }
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if !stderr.is_empty() {
-            last_err = stderr;
-        }
-    }
-
-    if last_err.is_empty() {
-        Err(NoteError::new(
-            "signature verification failed (tampered content, bad signature, or wrong namespace)",
-        ))
-    } else {
-        Err(NoteError::new(format!(
-            "signature verification failed: {last_err}"
-        )))
-    }
 }

@@ -318,9 +318,16 @@ fn mcp_limit_since_and_details() {
     // A modified value works as the next since.
     assert!(ids(&call(&format!(r#"{{"since":"{modified}"}}"#))).contains(&"w/c".to_string()));
 
+    // Whole-number string limit is accepted.
+    let str_limit = call(r#"{"limit":"1"}"#);
+    assert_eq!(
+        str_limit.get("isError").and_then(Value::as_bool),
+        Some(false)
+    );
+
     for (args, needle) in [
         (r#"{"limit":0}"#, "limit must be at least 1"),
-        (r#"{"limit":"5"}"#, "invalid arguments: limit must be an integer, got \"5\" (string). Call relatum_ls again with limit like 5."),
+        (r#"{"limit":"five"}"#, "invalid arguments: limit must be an integer, got \"five\" (string). Call relatum_ls again with limit like 5."),
         (r#"{"since":"soon"}"#, "since must be a date like 2026-11-06 (from local midnight)"),
         (r#"{"details":"yes"}"#, "invalid arguments: details must be true or false, got \"yes\" (string)."),
     ] {

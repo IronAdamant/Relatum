@@ -7,9 +7,9 @@ use crate::json::{self, Value};
 use crate::mcp_groups::{Groups, Surface};
 use crate::mcp_schema;
 use crate::mcp_support::{
-    bool_or, check_optional_bool, check_optional_str, lookup, optional_int, optional_string,
-    optional_tags, path_is_null, require_present_str, require_str, require_string_list,
-    store_for_init, string_or, type_error, validate_ls, InvokeErr, Want, INVALID,
+    bool_or, check_optional_bool, check_optional_str, id_list, lookup, optional_int,
+    optional_string, optional_tags, path_is_null, require_present_str, require_str, store_for_init,
+    string_or, type_error, unknown_keys_warning, validate_ls, InvokeErr, Want, INVALID,
 };
 use crate::ops::{self, TagsIn};
 use crate::prog;
@@ -307,9 +307,9 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
             .transpose()
             .map_err(|err| note(err, surface))?;
         let root = tool_root(surface)?;
-        check_scope(&root, scope, surface)?;
+        let scope = grammar::cleaned_scope(scope);
         let query = ops::LsQuery {
-            scope: scope.to_string(),
+            scope: scope.clone(),
             kind,
             tag,
             include_superseded: include,
@@ -317,8 +317,17 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
             limit,
             details,
             bodies,
+            lenient_scope: true,
         };
         let listing = ops::list_notes_with(&root, &query).map_err(|err| note(err, surface))?;
+        let (why_empty, scope_is_note, more) =
+            (listing.why_empty, listing.scope_is_note, listing.more);
+        let listing = ops::Listing {
+            rows: listing.rows,
+            more,
+            why_empty,
+            scope_is_note,
+        };
         let notes = listing
             .rows
             .into_iter()
@@ -374,6 +383,12 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 if row.immutable {
                     pairs.push(("immutable", json::bool_val(true)));
                 }
+                if let Some(amended_by) = row.amended_by {
+                    pairs.push((
+                        "amended_by",
+                        json::arr(amended_by.iter().map(|s| json::s(s)).collect()),
+                    ));
+                }
                 json::obj(pairs)
             })
             .collect();
@@ -381,10 +396,42 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         if listing.more > 0 {
             result.push(("more", Value::Number(listing.more.to_string())));
         }
+        if let Some(why) = &listing.why_empty {
+            result.push(("why_empty", json::s(why)));
+        }
+        let mut ls_warnings = Vec::new();
+        if listing.scope_is_note {
+            ls_warnings.push(format!(
+                "{scope} is a note, not a folder: it is listed alone; {get} reads it",
+                get = prog::shown("get")
+            ));
+        }
+        if let Some(warn) = unknown_keys_warning(
+            name,
+            args,
+            &[
+                "scope",
+                "kind",
+                "tag",
+                "include_superseded",
+                "limit",
+                "since",
+                "details",
+                "include_bodies",
+            ],
+        ) {
+            ls_warnings.push(warn);
+        }
+        if !ls_warnings.is_empty() {
+            result.push((
+                "warnings",
+                json::arr(ls_warnings.iter().map(|w| json::s(w)).collect()),
+            ));
+        }
         return Ok(json::obj(result));
     }
     if name == prog::tool("get") {
-        let ids = require_string_list(name, args, "ids")?;
+        let ids = id_list(name, args)?;
         if ids.is_empty() {
             return Err(InvokeErr::Note(format!(
                 "{} needs at least one note id",
@@ -417,9 +464,19 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         let root = tool_root(surface)?;
         let mut found = Vec::new();
         let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        if let Some(warn) = unknown_keys_warning(
+            name,
+            args,
+            &["ids", "id", "include_superseded", "last", "expect"],
+        ) {
+            warnings.push(warn);
+        }
         for requested in &ids {
             let (id_and_anchor, pinned) = stamp::split_pinned(requested);
-            let (id, anchor) = crate::section::split_anchor(id_and_anchor);
+            let (raw_id, anchor) = crate::section::split_anchor(id_and_anchor);
+            let cleaned = grammar::cleaned_id(raw_id);
+            let lookup_id = cleaned.as_deref().unwrap_or(raw_id);
             let pinned = match pinned.map(stamp::parse_expect).transpose() {
                 Ok(pinned) => pinned,
                 Err(err) => {
@@ -439,33 +496,49 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 }
                 (pinned, given) => pinned.or(given),
             };
-            match ops::resolve(&root, id) {
-                Ok(resolved) => match anchor {
-                    Some(slug) => {
-                        let extracted =
-                            crate::section::extract(&resolved.note.body, &resolved.final_id, slug)
-                                .map(|(sec, all_slugs)| {
-                                    (sec.slug, sec.slice.to_string(), all_slugs)
-                                });
-                        match extracted {
-                            Ok(hit) => found.push((
-                                id_and_anchor.to_string(),
-                                resolved,
-                                expected,
-                                Some(hit),
-                            )),
-                            Err(err) => errors.push(json::obj(vec![
-                                ("id", json::s(id_and_anchor)),
-                                ("error", json::s(&err.message)),
-                            ])),
+            match ops::resolve(&root, lookup_id) {
+                Ok(resolved) => {
+                    if let Some(clean) = &cleaned {
+                        warnings.push(format!(
+                            "cleaned id \"{raw_id}\" to \"{clean}\" (note ids omit .md and folder prefixes)"
+                        ));
+                    }
+                    match anchor {
+                        Some(slug) => {
+                            let extracted = crate::section::extract(
+                                &resolved.note.body,
+                                &resolved.final_id,
+                                slug,
+                            )
+                            .map(|(sec, all_slugs)| (sec.slug, sec.slice.to_string(), all_slugs));
+                            match extracted {
+                                Ok(hit) => found.push((
+                                    id_and_anchor.to_string(),
+                                    resolved,
+                                    expected,
+                                    Some(hit),
+                                )),
+                                Err(err) => errors.push(json::obj(vec![
+                                    ("id", json::s(id_and_anchor)),
+                                    ("error", json::s(&err.message)),
+                                ])),
+                            }
+                        }
+                        None => found.push((raw_id.to_string(), resolved, expected, None)),
+                    }
+                }
+                Err(err) => {
+                    let mut msg = agent_message(err, surface);
+                    if msg == format!("no such note: {lookup_id}") {
+                        if let Some(hint) = ops::missing_note_hint(&root, lookup_id) {
+                            msg = format!("{msg} ({hint})");
                         }
                     }
-                    None => found.push((id.to_string(), resolved, expected, None)),
-                },
-                Err(err) => errors.push(json::obj(vec![
-                    ("id", json::s(id_and_anchor)),
-                    ("error", json::s(&agent_message(err, surface))),
-                ])),
+                    errors.push(json::obj(vec![
+                        ("id", json::s(id_and_anchor)),
+                        ("error", json::s(&msg)),
+                    ]));
+                }
             }
         }
         let mut notes: Vec<Value> = found
@@ -486,10 +559,14 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 }
             }
         }
-        return Ok(json::obj(vec![
-            ("notes", json::arr(notes)),
-            ("errors", json::arr(errors)),
-        ]));
+        let mut result = vec![("notes", json::arr(notes)), ("errors", json::arr(errors))];
+        if !warnings.is_empty() {
+            result.push((
+                "warnings",
+                json::arr(warnings.iter().map(|w| json::s(w)).collect()),
+            ));
+        }
+        return Ok(json::obj(result));
     }
     if name == prog::tool("new") {
         if let Some(items) = lookup(args, "notes").filter(|value| !matches!(value, Value::Null)) {
@@ -501,41 +578,63 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         let body = require_present_str(name, args, "body")?;
         check_optional_str(name, args, "author")?;
         check_optional_str(name, args, "supersedes")?;
+        check_optional_str(name, args, "amends")?;
         let tags = optional_tags(name, args)?;
         let author = optional_string(args, "author");
         let supersedes = optional_string(args, "supersedes").filter(|old| !old.is_empty());
+        let amends = optional_string(args, "amends").filter(|old| !old.is_empty());
         let (root, created) = root_for_write(surface)?;
-        if let Some(old) = supersedes {
-            let item = ops::NewNote {
-                id: id.clone(),
-                kind,
-                summary,
-                body,
-                author,
-                tags: tags.map(TagsIn::List),
-                supersedes: Some(old.clone()),
-            };
-            let added =
-                ops::add_notes(&root, vec![item], false).map_err(|err| note(err, surface))?;
-            let mut pairs = vec![
-                ("id", json::s(&id)),
-                ("superseded", json::s(&old)),
-                ("written", written_of(&added)),
-            ];
-            push_created(&mut pairs, created);
-            return Ok(json::obj(pairs));
+        let item = ops::NewNote {
+            id: id.clone(),
+            kind,
+            summary,
+            body,
+            author,
+            tags: tags.map(TagsIn::List),
+            supersedes: supersedes.clone(),
+            amends: amends.clone(),
+        };
+        let added = ops::add_notes(&root, vec![item], false).map_err(|err| {
+            let mut msg = agent_message(err, surface);
+            if msg.starts_with("invalid note id:") {
+                if let Some(slug) = grammar::suggested_id(&id) {
+                    msg.push_str(&format!(" Try {slug}."));
+                }
+            }
+            InvokeErr::Note(msg)
+        })?;
+        let mut warnings = added[0].warnings.clone();
+        if let Some(warn) = unknown_keys_warning(
+            name,
+            args,
+            &[
+                "id",
+                "kind",
+                "summary",
+                "body",
+                "author",
+                "tags",
+                "supersedes",
+                "amends",
+                "notes",
+            ],
+        ) {
+            warnings.push(warn);
         }
-        let (_, stamp) = ops::add_note_stamped(
-            &root,
-            &id,
-            &kind,
-            &summary,
-            &body,
-            author.as_deref(),
-            tags.map(TagsIn::List),
-        )
-        .map_err(|err| note(err, surface))?;
-        let mut pairs = vec![("id", json::s(&id)), ("written", written(&[(&id, &stamp)]))];
+        let mut pairs = vec![("id", json::s(&id))];
+        if let Some(old) = supersedes {
+            pairs.push(("superseded", json::s(&old)));
+        }
+        if let Some(target) = amends {
+            pairs.push(("amended", json::s(&target)));
+        }
+        pairs.push(("written", written_of(&added)));
+        if !warnings.is_empty() {
+            pairs.push((
+                "warnings",
+                json::arr(warnings.iter().map(|w| json::s(w)).collect()),
+            ));
+        }
         push_created(&mut pairs, created);
         return Ok(json::obj(pairs));
     }
@@ -567,19 +666,33 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         let author = require_present_str(name, args, "author")?;
         check_optional_str(name, args, "summary")?;
         check_optional_str(name, args, "body")?;
+        check_optional_str(name, args, "amends")?;
         let change = ops::NoteEdit {
             summary: optional_string(args, "summary"),
             body: optional_string(args, "body"),
             tags: optional_tags(name, args)?,
+            amends: optional_string(args, "amends"),
         };
         let root = tool_root(surface)?;
-        let (updated, stamp) =
-            ops::edit_note(&root, &id, &author, change).map_err(|err| note(err, surface))?;
-        return Ok(json::obj(vec![
-            ("id", json::s(&id)),
-            ("updated", json::s(&updated)),
-            ("written", written(&[(&id, &stamp)])),
-        ]));
+        let edited = ops::edit_note_detailed(&root, &id, &author, change, None)
+            .map_err(|err| note(err, surface))?;
+        let mut written_notes: Vec<(&str, &str)> = vec![(&id, &edited.stamp)];
+        if let Some((target_id, target_stamp)) = &edited.amended {
+            written_notes.push((target_id, target_stamp));
+        }
+        let mut pairs = vec![("id", json::s(&id)), ("updated", json::s(&edited.updated))];
+        if let Some((target_id, _)) = &edited.amended {
+            pairs.push(("amended", json::s(target_id)));
+        }
+        pairs.push(("written", written(&written_notes)));
+        if let Some(warn) = unknown_keys_warning(
+            name,
+            args,
+            &["id", "author", "summary", "body", "tags", "amends"],
+        ) {
+            pairs.push(("warnings", json::arr(vec![json::s(&warn)])));
+        }
+        return Ok(json::obj(pairs));
     }
     if name == prog::tool("check") {
         check_optional_bool(name, args, "full")?;
@@ -609,25 +722,27 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         let id = require_present_str(name, args, "id")?;
         let heading = require_present_str(name, args, "heading")?;
         let body = require_present_str(name, args, "body")?;
-        let root = tool_root(surface)?;
-        let done = crate::log::append(&root, &id, &heading, &body).map_err(|err| {
-            if err.message == format!("no such note: {id}") {
-                let make = named(surface, "new").map(|new| {
-                    format!(
-                        " Create it first: {new} with id {id}, kind log, a one-line summary, and body \"\" (or what the log is for)."
-                    )
-                });
-                return InvokeErr::Note(format!("no such note: {id}.{}", make.unwrap_or_default()));
-            }
-            note(err, surface)
-        })?;
-        return Ok(json::obj(vec![
+        check_optional_str(name, args, "summary")?;
+        let summary = optional_string(args, "summary");
+        let (root, created_store) = root_for_write(surface)?;
+        let done = crate::log::append_entry(&root, &id, &heading, &body, summary.as_deref(), None)
+            .map_err(|err| note(err, surface))?;
+        let mut pairs = vec![
             ("id", json::s(&id)),
             ("heading", json::s(&done.heading)),
             ("sections", Value::Number(done.sections.to_string())),
             ("updated", json::s(&done.updated)),
             ("written", written(&[(&id, &done.stamp)])),
-        ]));
+        ];
+        if done.created {
+            pairs.push(("created", json::bool_val(true)));
+        }
+        if let Some(warn) = unknown_keys_warning(name, args, &["id", "heading", "body", "summary"])
+        {
+            pairs.push(("warnings", json::arr(vec![json::s(&warn)])));
+        }
+        push_created(&mut pairs, created_store);
+        return Ok(json::obj(pairs));
     }
     Err(InvokeErr::Note(format!("Unknown tool: {name}")))
 }
@@ -686,11 +801,33 @@ fn new_batch(
                 .map(|old| json::obj(vec![("old", json::s(old)), ("new", json::s(&item.id))]))
         })
         .collect();
+    let amended: Vec<Value> = added
+        .iter()
+        .filter_map(|item| {
+            item.amended
+                .as_ref()
+                .map(|old| json::obj(vec![("old", json::s(old)), ("new", json::s(&item.id))]))
+        })
+        .collect();
+    let warnings: Vec<Value> = added
+        .iter()
+        .flat_map(|item| {
+            item.warnings
+                .iter()
+                .map(|warn| json::s(&format!("{}: {warn}", item.id)))
+        })
+        .collect();
     let mut result = vec![("ids", json::arr(ids))];
     if !superseded.is_empty() {
         result.push(("superseded", json::arr(superseded)));
     }
+    if !amended.is_empty() {
+        result.push(("amended", json::arr(amended)));
+    }
     result.push(("written", written_of(&added)));
+    if !warnings.is_empty() {
+        result.push(("warnings", json::arr(warnings)));
+    }
     push_created(&mut result, created);
     Ok(json::obj(result))
 }
@@ -712,7 +849,7 @@ fn written(notes: &[(&str, &str)]) -> Value {
 }
 
 /// `written` for `add_notes`: the new notes, then the notes they marked
-/// superseded.
+/// superseded or amended.
 fn written_of(added: &[ops::Added]) -> Value {
     let mut notes: Vec<(&str, &str)> = added
         .iter()
@@ -721,6 +858,9 @@ fn written_of(added: &[ops::Added]) -> Value {
     for item in added {
         if let (Some(old), Some(stamp)) = (&item.superseded, &item.superseded_stamp) {
             notes.push((old, stamp));
+        }
+        if let (Some(target), Some(stamp)) = (&item.amended, &item.amended_stamp) {
+            notes.push((target, stamp));
         }
     }
     written(&notes)
@@ -750,6 +890,11 @@ fn fetched(
     } else {
         (note.body.trim_end_matches('\n').to_string(), 0)
     };
+    let body = match crate::amend::banner(&resolved.amended_by) {
+        Some(notice) if body.is_empty() => notice,
+        Some(notice) => format!("{notice}\n\n{body}"),
+        None => body,
+    };
     let mut pairs = vec![
         ("requested_id", json::s(requested)),
         ("id", json::s(&resolved.final_id)),
@@ -768,7 +913,7 @@ fn fetched(
     if let Some((slug, _, all_slugs)) = section_hit {
         pairs.push(("section", json::s(slug)));
         pairs.push((
-            "sections",
+            "available_sections",
             json::arr(all_slugs.iter().map(|s| json::s(s)).collect()),
         ));
     } else if is_log {
@@ -808,6 +953,30 @@ fn fetched(
     }
     if note.is_immutable() {
         pairs.push(("immutable", json::bool_val(true)));
+    }
+    let amends = crate::amend::ids_of(note, "amends");
+    if !amends.is_empty() {
+        pairs.push((
+            "amends",
+            json::arr(amends.iter().map(|s| json::s(s)).collect()),
+        ));
+    }
+    if !resolved.amended_by.is_empty() {
+        pairs.push((
+            "amended_by",
+            json::arr(
+                resolved
+                    .amended_by
+                    .iter()
+                    .map(|item| {
+                        json::obj(vec![
+                            ("id", json::s(&item.id)),
+                            ("summary", json::s(&item.summary)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ));
     }
     let stamp = resolved.stamp();
     if let Some(expected) = expected {

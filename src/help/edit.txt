@@ -1,5 +1,5 @@
 edit a live note in place (only its author may edit it); immutable notes
-require --sig verified against the store's trusted allowed_signers
+require --sig verified against your signers file (~/.config/sigillum/allowed_signers)
 
 positional arguments:
   id
@@ -10,6 +10,7 @@ options:
   --summary SUMMARY      new one-line summary (at most 200 characters)
   --body BODY            new body (replaces the whole body; - reads stdin)
   --tags TAGS            comma-separated tag slugs (empty string clears tags)
+  --amends OLD           mark OLD amended by this note in the same write
   --sig SIG              detached OpenSSH signature unlocking an immutable note
-  --signers SIGNERS      optional path (must match the store's allowed_signers)
-  --namespace NAMESPACE  signing namespace for --sig (default: sigillum)
+  --signers SIGNERS      optional path (must match your signers file)
+  --namespace NAMESPACE  signing namespace for --sig (default: relatum-unlock)

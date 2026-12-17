@@ -21,6 +21,8 @@ pub enum Command {
         body: Option<String>,
         /// `--supersedes OLD`: mark OLD superseded by this note, same call.
         supersedes: Option<String>,
+        /// `--amends OLD`: mark OLD amended by this note, same call.
+        amends: Option<String>,
         /// `--batch FILE` (`-` is stdin): a JSON array of notes, written
         /// all or none. The other arguments are then empty.
         batch: Option<String>,
@@ -74,6 +76,7 @@ pub enum Command {
         summary: Option<String>,
         body: Option<String>,
         tags: Option<String>,
+        amends: Option<String>,
         sig: Option<String>,
         signers: Option<String>,
         namespace: Option<String>,
@@ -354,6 +357,7 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
             tags: opt("--tags"),
             body: opt("--body"),
             supersedes: opt("--supersedes"),
+            amends: opt("--amends"),
             batch: opt("--batch"),
         },
         "ls" => Command::Ls {
@@ -411,6 +415,7 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
             summary: opt("--summary"),
             body: opt("--body"),
             tags: opt("--tags"),
+            amends: opt("--amends"),
             sig: opt("--sig"),
             signers: opt("--signers"),
             namespace: opt("--namespace"),
@@ -483,6 +488,11 @@ fn flags_for(cmd: &str) -> Vec<Flag> {
             },
             Flag {
                 name: "--supersedes",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--amends",
                 takes: true,
                 required: false,
             },
@@ -603,6 +613,11 @@ fn flags_for(cmd: &str) -> Vec<Flag> {
             },
             Flag {
                 name: "--tags",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--amends",
                 takes: true,
                 required: false,
             },

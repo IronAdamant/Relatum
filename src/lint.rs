@@ -69,6 +69,16 @@ impl Lint {
 
 /// Lint every visible note under `scope` (empty: the whole store).
 pub fn lint(root: &Path, scope: &str) -> NoteResult<Lint> {
+    lint_with_policy(root, scope, &crate::sig::VerifyPolicy::system())
+}
+
+/// `lint` with an explicit `VerifyPolicy` for library callers (tests); CLI/MCP
+/// always use `VerifyPolicy::system()`.
+pub fn lint_with_policy(
+    root: &Path,
+    scope: &str,
+    policy: &crate::sig::VerifyPolicy<'_>,
+) -> NoteResult<Lint> {
     let mut issues = Vec::new();
     if scope.trim_matches('/').is_empty() {
         for problem in Filter::load(root).problems {
@@ -107,7 +117,15 @@ pub fn lint(root: &Path, scope: &str) -> NoteResult<Lint> {
                 if broken {
                     damaged += 1;
                 } else {
-                    checker.check_note(root, id, &entry.path, &text, &parsed, &mut issues);
+                    checker.check_note_with_policy(
+                        root,
+                        id,
+                        &entry.path,
+                        &text,
+                        &parsed,
+                        policy,
+                        &mut issues,
+                    );
                 }
                 !broken
                     && grammar::valid_id(id)
@@ -349,14 +367,18 @@ pub fn fix_for(class: &str, count: usize, tool: &dyn Fn(&str) -> Option<String>)
         "bad use_for" => format!("{n} {has} an empty use_for value: list trigger phrases or remove the key"),
         "bad do_not_use_for" => format!("{n} {has} an empty do_not_use_for value: list negative triggers or remove the key"),
         "bad route_to" => format!("{n} {has} an empty route_to value: name a target note id or remove the key"),
+        "bad amends" => format!("{n} {has} an invalid amends value: set amends to a valid note id or inline list of ids"),
+        "bad amended_by" => format!("{n} {has} an invalid amended_by value: set amended_by to a valid note id or inline list of ids"),
+        "dangling amendment" => format!("{n} {has} an amendment pointing to a missing note: fix or remove the amends/amended_by id"),
+        "unlinked amendment" => format!("{n} {has} a one-sided amendment link: add the matching amends or amended_by key on the other note"),
         "broken section link" => format!("{n} {has} a broken <id>#<slug> reference: fix the note id or H2 heading slug"),
-        "thin section" => format!("{n} {has} thin H2 playbook sections (< 25 lines): merge small sections into cohesive blocks"),
         "3nf overlap" => format!("{n} duplicate _shared/ kernel text (>= 0.05 8-gram Jaccard): cite _shared/<id>#<slug> instead"),
         "mega-line" => format!("{n} {has} prose lines over 400 characters: wrap long lines outside tables and code fences"),
         "fixed rule budget" => "trim active _shared/ kernel notes or raise max_fixed_rule_bytes in .budget".to_string(),
         "budget file line" => "fix or remove invalid lines in .budget (use an integer or max_fixed_rule_bytes: <bytes>)".to_string(),
         "glossary term" => format!("{n} use retired terms banned in .glossary: replace them with the canonical term"),
-        "immutable signature" => format!("{n} {has} an immutable .sig sidecar that failed verification: re-sign with a trusted human key in allowed_signers"),
+        "immutable signature" => format!("{n} {has} an immutable .sig sidecar that failed verification: re-sign with a key listed in your signers file (~/.config/sigillum/allowed_signers)"),
+        "ignored project signers" => "per-project allowed_signers files are no longer read: move trusted keys to ~/.config/sigillum/allowed_signers and remove the project copy".to_string(),
         _ => format!("{n}: see the examples"),
     }
 }

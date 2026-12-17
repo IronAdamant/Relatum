@@ -49,7 +49,18 @@ pub(crate) fn optional_string(args: &Value, key: &str) -> Option<String> {
 pub(crate) fn bool_or(args: &Value, key: &str, default: bool) -> bool {
     match lookup(args, key) {
         Some(Value::Bool(value)) => *value,
+        Some(Value::String(text)) => bool_word(text).unwrap_or(default),
         _ => default,
+    }
+}
+
+/// `"true"` and `"false"` sent as strings (a common slip) read as the
+/// booleans they spell.
+fn bool_word(text: &str) -> Option<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
     }
 }
 
@@ -83,28 +94,99 @@ pub(crate) fn require_present_str(
     }
 }
 
-pub(crate) fn require_string_list(
-    tool: &str,
-    args: &Value,
-    key: &str,
-) -> Result<Vec<String>, InvokeErr> {
-    match lookup(args, key) {
-        None => Err(missing(tool, key, args)),
-        Some(Value::Array(items)) => {
-            let mut out = Vec::new();
-            for item in items {
-                match item {
-                    Value::String(text) => out.push(text.clone()),
-                    _ => {
-                        let list = Value::Array(items.clone());
-                        return Err(type_error(tool, key, Want::StrList, &list));
+/// The ids of a read call: `ids`, `id`, or both. Each may be a list of
+/// strings, one id, several ids in one string (commas or spaces between
+/// them), or a JSON list sent as a string (`"[\"a\", \"b\"]"`): the forms
+/// agents send. An id named twice is read once.
+pub(crate) fn id_list(tool: &str, args: &Value) -> Result<Vec<String>, InvokeErr> {
+    let mut out: Vec<String> = Vec::new();
+    let mut given = false;
+    for key in ["ids", "id"] {
+        let found = match lookup(args, key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Array(items)) => strings_of(tool, key, items)?,
+            Some(Value::String(text)) => {
+                let text = text.trim();
+                if text.starts_with('[') {
+                    match crate::json::parse(text) {
+                        Ok(Value::Array(items)) => strings_of(tool, key, &items)?,
+                        _ => {
+                            return Err(type_error(
+                                tool,
+                                key,
+                                Want::StrList,
+                                &Value::String(text.to_string()),
+                            ))
+                        }
                     }
+                } else if single_id_candidate(text) {
+                    vec![text.to_string()]
+                } else {
+                    text.split(|c: char| c == ',' || c.is_whitespace())
+                        .filter(|part| !part.is_empty())
+                        .map(str::to_string)
+                        .collect()
                 }
             }
-            Ok(out)
+            Some(value) => return Err(type_error(tool, key, Want::StrList, value)),
+        };
+        given = true;
+        for id in found {
+            if !out.contains(&id) {
+                out.push(id);
+            }
         }
-        Some(value) => Err(type_error(tool, key, Want::StrList, value)),
     }
+    if !given {
+        return Err(missing(tool, "ids", args));
+    }
+    Ok(out)
+}
+
+fn strings_of(tool: &str, key: &str, items: &[Value]) -> Result<Vec<String>, InvokeErr> {
+    items
+        .iter()
+        .map(|item| match item {
+            Value::String(text) => Ok(text.trim().to_string()),
+            _ => Err(type_error(
+                tool,
+                key,
+                Want::StrList,
+                &Value::Array(items.to_vec()),
+            )),
+        })
+        .collect()
+}
+
+/// Warning line when a call passed extra arguments the tool does not use.
+pub(crate) fn unknown_keys_warning(tool: &str, args: &Value, known: &[&str]) -> Option<String> {
+    let extra: Vec<&str> = object_pairs(args)
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| !known.contains(key))
+        .collect();
+    if extra.is_empty() {
+        return None;
+    }
+    let word = if extra.len() == 1 {
+        "argument"
+    } else {
+        "arguments"
+    };
+    Some(format!(
+        "ignored unknown {word}: {}; {tool} takes {}",
+        extra.join(", "),
+        known.join(", ")
+    ))
+}
+
+/// True when `text` as a whole names one note (possibly with a file path
+/// containing spaces, a `#section`, or an `@stamp`), so whitespace must not
+/// split it into pieces.
+fn single_id_candidate(text: &str) -> bool {
+    let (id_and_anchor, _) = crate::stamp::split_pinned(text);
+    let (raw_id, _) = crate::section::split_anchor(id_and_anchor);
+    crate::grammar::valid_id(raw_id) || crate::grammar::cleaned_id(raw_id).is_some()
 }
 
 pub(crate) fn check_optional_str(tool: &str, args: &Value, key: &str) -> Result<(), InvokeErr> {
@@ -117,6 +199,8 @@ pub(crate) fn check_optional_str(tool: &str, args: &Value, key: &str) -> Result<
 pub(crate) fn optional_tags(tool: &str, args: &Value) -> Result<Option<Vec<String>>, InvokeErr> {
     match lookup(args, "tags") {
         None | Some(Value::Null) => Ok(None),
+        // Tags in one string, as the command line takes them.
+        Some(Value::String(text)) => Ok(Some(tag_words(text))),
         Some(Value::Array(items)) => {
             let mut out = Vec::new();
             for item in items {
@@ -134,6 +218,15 @@ pub(crate) fn optional_tags(tool: &str, args: &Value) -> Result<Option<Vec<Strin
     }
 }
 
+/// Tags sent as one string: split at commas and spaces, `[` `]` and quotes
+/// dropped, so `"net, retry"` and `"[\"net\"]"` both read.
+pub(crate) fn tag_words(text: &str) -> Vec<String> {
+    text.split(|c: char| c == ',' || c.is_whitespace() || matches!(c, '[' | ']' | '"' | '\''))
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 pub(crate) fn validate_ls(tool: &str, args: &Value) -> Result<(), InvokeErr> {
     check_optional_str(tool, args, "scope")?;
     check_optional_str(tool, args, "kind")?;
@@ -147,7 +240,8 @@ pub(crate) fn validate_ls(tool: &str, args: &Value) -> Result<(), InvokeErr> {
 
 pub(crate) fn check_optional_bool(tool: &str, args: &Value, key: &str) -> Result<(), InvokeErr> {
     match lookup(args, key) {
-        None | Some(Value::Bool(_)) => Ok(()),
+        None | Some(Value::Null) | Some(Value::Bool(_)) => Ok(()),
+        Some(Value::String(text)) if bool_word(text).is_some() => Ok(()),
         Some(value) => Err(type_error(tool, key, Want::Bool, value)),
     }
 }
@@ -165,6 +259,10 @@ pub(crate) fn optional_int(tool: &str, args: &Value, key: &str) -> Result<Option
                 &Value::Number(text.clone()),
             )),
         },
+        // A whole number sent as a string ("5") reads as the number.
+        Some(Value::String(text)) if text.trim().parse::<i64>().is_ok() => {
+            Ok(text.trim().parse::<i64>().ok())
+        }
         Some(value) => Err(type_error(tool, key, Want::Int, value)),
     }
 }
@@ -240,11 +338,14 @@ fn missing(tool: &str, key: &str, args: &Value) -> InvokeErr {
     // relatum_new also takes a batch instead of one note's fields.
     let or_batch = if tool == prog::tool("new") {
         ", or notes"
+    } else if tool == prog::tool("get") {
+        ": a list of note ids such as [\"net/retry\"] (or id, for one)"
     } else {
         ""
     };
+    let alias = alias_hint(&fields, args);
     let text = format!(
-        "{INVALID}missing required {word} {}. {tool} needs {}{or_batch}.",
+        "{INVALID}missing required {word} {}. {tool} needs {}{or_batch}.{alias}",
         fields.join(", "),
         and_list(
             required
@@ -258,6 +359,31 @@ fn missing(tool: &str, key: &str, args: &Value) -> InvokeErr {
     InvokeErr::Validation {
         fields: sorted,
         text,
+    }
+}
+
+/// Name common parameter aliases (e.g. `title` -> `summary`, `content` -> `body`)
+/// when a call missed a required parameter and sent an alias instead.
+fn alias_hint(missing_fields: &[String], args: &Value) -> String {
+    const ALIASES: &[(&str, &str)] = &[
+        ("title", "summary"),
+        ("content", "body"),
+        ("text", "body"),
+        ("note_id", "id"),
+        ("name", "id"),
+        ("path", "id"),
+        ("type", "kind"),
+    ];
+    let mut hints = Vec::new();
+    for (sent, want) in ALIASES {
+        if missing_fields.iter().any(|field| field == want) && lookup(args, sent).is_some() {
+            hints.push(format!("use {want} instead of {sent}"));
+        }
+    }
+    if hints.is_empty() {
+        String::new()
+    } else {
+        format!(" ({}).", hints.join("; "))
     }
 }
 

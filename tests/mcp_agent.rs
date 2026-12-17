@@ -142,10 +142,18 @@ fn errors_name_the_next_step() {
     expect_error(0, "relatum_new with your first note creates the store there, or relatum_init creates it empty");
     assert!(text(&results[0]).contains("SWARMNOTES_DIR"));
     assert!(!is_error(&results[1]));
-    expect_error(2, "no such scope: work/a. Nothing is written there yet; relatum_new with an id like work/a/<slug> creates it.");
-    expect_error(
-        3,
-        "no such scope: Not A Scope. relatum_ls with no scope lists every note.",
+    assert!(!is_error(&results[2]), "{}", text(&results[2]));
+    assert!(
+        text(&results[2]).contains("\"why_empty\"") && text(&results[2]).contains("work/a/<slug>"),
+        "{}",
+        text(&results[2])
+    );
+    assert!(!is_error(&results[3]), "{}", text(&results[3]));
+    assert!(
+        text(&results[3]).contains("\"why_empty\"")
+            && text(&results[3]).contains("list with no scope"),
+        "{}",
+        text(&results[3])
     );
     expect_error(4, "invalid note id: 'Plan/Bad Id'. Ids are lowercase segments joined by /, each matching _?[a-z0-9][a-z0-9-]*, e.g. net/retry-decision.");
     let got = results[5]
@@ -182,13 +190,13 @@ fn validation_errors_are_one_actionable_line() {
             ),
             (
                 "relatum_new",
-                r#"{"id":"a","kind":"finding","summary":"s","body":"b","tags":"net"}"#,
+                r#"{"id":"a","kind":"finding","summary":"s","body":"b","tags":5}"#,
             ),
             (
                 "relatum_new",
                 r#"{"id":"a","kind":"finding","summary":"s","body":"b","tags":["net",3]}"#,
             ),
-            ("relatum_get", r#"{"ids":"net/retry"}"#),
+            ("relatum_get", r#"{"ids":5}"#),
             ("relatum_get", "{}"),
             ("relatum_supersede", r#"{"old":"a"}"#),
             ("relatum_ls", r#"{"include_superseded":"yes"}"#),
@@ -200,10 +208,10 @@ fn validation_errors_are_one_actionable_line() {
         "missing required arguments kind, summary, body. relatum_new needs id, kind, summary, and body, or notes.",
         "missing required argument body. relatum_new needs id, kind, summary, and body, or notes.",
         "summary must be a string, got 5 (number). Call relatum_new again with summary like \"text\".",
-        "tags must be a list of strings, got \"net\" (string). Call relatum_new again with tags like [\"net/retry\"].",
+        "tags must be a list of strings, got 5 (number). Call relatum_new again with tags like [\"net/retry\"].",
         "tags must be a list of strings, got [\"net\",3] (list). Call relatum_new again with tags like [\"net/retry\"].",
-        "ids must be a list of strings, got \"net/retry\" (string). Call relatum_get again with ids like [\"net/retry\"].",
-        "missing required argument ids. relatum_get needs ids.",
+        "ids must be a list of strings, got 5 (number). Call relatum_get again with ids like [\"net/retry\"].",
+        "missing required argument ids. relatum_get needs ids: a list of note ids such as [\"net/retry\"] (or id, for one).",
         "missing required argument new. relatum_supersede needs old and new.",
         "include_superseded must be true or false, got \"yes\" (string). Call relatum_ls again with include_superseded like true.",
         "scope must be a string, got a long list. Call relatum_ls again with scope like \"text\".",
@@ -326,7 +334,7 @@ fn edit_corrects_own_live_notes_and_points_elsewhere_otherwise() {
         r#"["plan","v2"]"#
     );
     err(4, "plan/split was written by parent, not worker-a; only its author edits it in place. Write a finding with your view, or write a replacement under a new id and call relatum_supersede with old set to this note.");
-    err(5, "nothing to change: pass summary, body, or tags");
+    err(5, "nothing to change: pass summary, body, tags, or amends");
     ok(6);
     let file = std::fs::read_to_string(dir.join(".swarmnotes/plan/split.md")).unwrap();
     assert!(!file.contains("tags:"), "{file}");
@@ -397,7 +405,7 @@ fn summary_limit_is_200_in_schema_and_errors() {
         (
             "relatum_new",
             format!(
-                r#"{{"id":"m5/a/handoff","kind":"context","summary":"{}","body":"b","author":"a"}}"#,
+                r#"{{"id":"m5/a/fitted","kind":"context","summary":"{}","body":"b","author":"a"}}"#,
                 sum(201)
             ),
         ),
@@ -430,13 +438,15 @@ fn summary_limit_is_200_in_schema_and_errors() {
         .map(|(name, args)| (*name, args.as_str()))
         .collect();
     let results = session(&dir, &borrowed);
-    let limit =
-        "summary is 201 characters; the limit is 200. Shorten it and put the detail in the body";
+    // relatum_new fits a >200-char summary with a warning and keeps the full text in the body.
     assert!(
-        is_error(&results[1]) && text(&results[1]).ends_with(limit),
+        !is_error(&results[1])
+            && text(&results[1]).contains("summary was 201 characters (the limit is 200)"),
         "{}",
         text(&results[1])
     );
+    let fitted_disk = std::fs::read_to_string(dir.join(".swarmnotes/m5/a/fitted.md")).unwrap();
+    assert!(fitted_disk.contains(&sum(201)), "{fitted_disk}");
     assert!(is_error(&results[2]), "{}", text(&results[2]));
     assert_eq!(
         text(&results[2]),

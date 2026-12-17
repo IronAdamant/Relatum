@@ -213,9 +213,22 @@ budget and may be created with an empty body.
   Concurrent appends are serialised by a lock file `.<name>.md.lock` beside
   the note; a lock older than ten seconds is taken over.
 - `relatum get ID --last N` and `relatum_get` with `last: N` return only the
-  last N sections; `relatum_get` adds `sections` (the count) for a log, and
+  last N sections; `relatum_get` adds `sections` (an integer count) for a log,
+  `available_sections` (an array of slugs) for `#section` anchors, and
   `relatum_ls` adds `last_section` (the newest heading).
+- The first `append` to a missing note id creates the `kind: log` note (and
+  store, if needed) automatically.
 - A log is not a rule: briefs may name it and its last heading.
+
+### Amendments
+
+A newer note may carry `amends: <older id>` (via `relatum new --amends`,
+`relatum_new`, `relatum edit --amends`, or `relatum_edit`). Writing it adds
+`amended_by: <new id>` (or an inline list when amended more than once) to the
+older note in the same call. Amending an `immutable: true` note is refused.
+`relatum get` and `relatum_get` of the older note display
+`amended by <id>: <its summary>` at the top (and return an `amended_by` array
+in MCP output). `relatum check` flags dangling amendments as errors.
 
 ### Size
 
@@ -430,9 +443,16 @@ that do not load, once. `relatum ready [--json]` prints one line:
 `tool`, `version`, `ready`, `state` (`ready`, `missing` (the first
 `relatum_new` creates it, so `ready` is true), `damaged` (notes that load
 are still served, so `ready` is true; the summary names the first cause)),
-`summary`, `fix`. `relatum_edit` is the
+`summary`, `fix`, `signers_file` (`<os-account-home>/.config/sigillum/allowed_signers`
+ignoring `HOME`/`USERPROFILE`, or null), `signers_file_state` (`present`,
+`missing`, or `unusable: <why>`), and `verifier` (absolute path of the system
+`ssh-keygen`, or null). `relatum_get` accepts `ids` (array, JSON-array string,
+or single id string) as well as `id`, cleans `.md`/path prefixes with a
+warning, returns found notes alongside missing ones with hints in `errors`,
+and shows `amended by` banners at the top. `relatum_ls` returns `why_empty`
+beside any empty `notes` list. `relatum_edit` is the
 in-place correction of section 5: it replaces a live note's summary, body,
-or tags and sets `updated` to today, and refuses unless `author` matches
+tags, or `amends` and sets `updated` to today, and refuses unless `author` matches
 the note's author (a note with no author takes the editor's). A superseded
 note cannot be edited; replacing a note is a new note plus
 `relatum_supersede`, and the errors say so. `relatum_init` only creates a store in
@@ -440,23 +460,57 @@ the current working directory or at `SWARMNOTES_DIR`. A tool result is a
 JSON object in `structuredContent.result`, repeated as compact JSON text.
 A tool error names the next step: with no store, write the first note with
 `relatum_new` (it creates the store), or call `relatum_init`, or set
-`SWARMNOTES_DIR`; for a scope with no notes yet, write one with
-`relatum_new`; for an invalid id, the id grammar above; for a
+`SWARMNOTES_DIR`; for an invalid id, the id grammar above; for a
 `relatum_supersede` whose new note does not exist, write it with
 `relatum_new` first. `relatum_new` takes `supersedes` (the id of a live
-note it replaces) and returns `superseded`; or `notes`, a list of objects
+note it replaces) and returns `superseded`; `amends` (the id of an older note
+it amends) and returns `amended`; or `notes`, a list of objects
 with the same fields (`id`, `kind`, `summary`, `body`, `author`, `tags`,
-`supersedes`) in place of one note's fields, returning `ids` and, when any
-note superseded another, `superseded` (`old`, `new` pairs). Sending both
+`supersedes`, `amends`) in place of one note's fields, returning `ids` and, when any
+note superseded or amended another, `superseded` / `amended` (`old`, `new` pairs). Sending both
 is an argument error, as is an item with an unknown field. An error names
 the item (`notes[1]: ...`) and says nothing was written. `relatum new
 --batch FILE` (`-` reads stdin) takes the same JSON array and prints each
 id, and `<old> -> <new>` after a note that superseded another; with
-`--batch`, the id and the other flags are not allowed. `relatum_new`,
-`relatum_edit`, and the CLI reject a
-summary over 200 characters (the input schema's `maxLength`), or one with a
-line break, saying how long it is and what the limit is; they never
-truncate. An argument of the
+`--batch`, the id and the other flags are not allowed. When `relatum_new` or
+`relatum new` receives a summary over 200 characters or with line breaks, it
+fits the summary to one line of at most 200 characters with a warning and puts
+the full text as the first paragraph of the body so nothing is lost.
+`relatum_edit` and `relatum check` still enforce the 200-character single-line
+summary limit.
+
+### Immutable Notes & Honest Threat Model
+
+Notes with `immutable: true` reject autonomous edits, supersedes, amends, and
+appends across all MCP calls and plain CLI calls. Unlocking via CLI (`edit`,
+`supersede`, `append`) requires `--sig <file.sig>` signed under namespace
+`relatum-unlock` (default) over the replay-proof payload:
+
+```text
+relatum-unlock-v1
+action: <edit|supersede|append>
+id: <note id>
+before: <current sha256-c1 stamp>
+after: <exact new sha256-c1 stamp>
+```
+
+Verification reads only the account's user-level signers file
+(`<os-account-home>/.config/sigillum/allowed_signers`, regular file, no
+symlinks; `HOME` and `USERPROFILE` ignored) and invokes the system `ssh-keygen`
+by absolute path with a cleared environment (`SystemRoot` and `ProgramData`
+derived from `GetSystemDirectoryW` on Windows; plain non-`\\?\` paths).
+`PATH`, `SIGILLUM_BIN`, and per-project `allowed_signers` files are never read.
+`relatum check` fails (exit 1) when an immutable note's `.sig` sidecar fails
+verification or the signers file is missing/unusable.
+
+**Threat-model boundary:** An agent with shell access can still modify files
+directly on disk, remove a `.sig` sidecar, or run another binary. The lock
+holds against every call through the installed `relatum` / `relatum-mcp`
+binaries regardless of arguments, environment variables, or store contents;
+the host harness's protected-files gate is what guards the signers file and
+immutable note files from direct shell writes.
+
+An argument of the
 wrong type, or a missing one, is a one-line error starting `invalid
 arguments: ` that names the field, the value received when short, what
 was expected, and how to call again.

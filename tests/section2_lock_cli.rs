@@ -317,45 +317,25 @@ fn immutable_lock_blocks_autonomous_edits_and_unlocks_with_ssh_sig() {
         "{err}"
     );
 
-    // Generate temp Ed25519 keypair + sign canonical bytes of `_shared/kernel.md`.
+    // Generate temp Ed25519 keypair + sign canonical bytes of `_shared/kernel.md` (sidecar)
+    // and replay-proof unlock payload (namespace `relatum-unlock`).
+    let verifier = relatum::sig_os::system_verifier().expect("system ssh-keygen must be available");
     let key_dir = scratch("ssh-keys");
-    let key_path = key_dir.join("id_ed25519");
-    let keygen = Command::new("ssh-keygen")
-        .args(["-t", "ed25519", "-N", "", "-f"])
-        .arg(&key_path)
-        .stdin(Stdio::null())
-        .output()
-        .expect("ssh-keygen must be available");
-    assert!(keygen.status.success(), "{:?}", keygen);
+    let (key_path, pub_key) = generate_ed25519(&key_dir, "id_ed25519");
+    let signers_path = key_dir.join("allowed_signers");
+    fs::write(&signers_path, format!("human-reviewer {pub_key}\n")).unwrap();
+    let policy = relatum::sig::VerifyPolicy {
+        signers: Some(&signers_path),
+        verifier: Some(&verifier),
+    };
 
-    let pub_key = fs::read_to_string(key_dir.join("id_ed25519.pub")).unwrap();
-    let signers_path = store.join("allowed_signers");
-    fs::write(
-        &signers_path,
-        format!("human-reviewer {}\n", pub_key.trim()),
-    )
-    .unwrap();
+    let sidecar_sig = sign_note_c1(&key_path, &kernel_path, &key_dir.join("sidecar"));
 
-    let canonical = canonicalise(&fs::read(&kernel_path).unwrap(), Scheme::C1).unwrap();
-    let payload_path = key_dir.join("payload");
-    fs::write(&payload_path, &canonical).unwrap();
-    let sign = Command::new("ssh-keygen")
-        .args(["-Y", "sign", "-f"])
-        .arg(&key_path)
-        .args(["-n", "sigillum"])
-        .arg(&payload_path)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(sign.status.success(), "{:?}", sign);
-    let sig_path = key_dir.join("payload.sig");
-
-    // Sidecar `.md.sig` verification in `relatum_check`.
+    // Sidecar `.md.sig` verification via lint_with_policy: valid passes; tampered fails as Error.
     let sidecar = store.join("_shared/kernel.md.sig");
-    fs::copy(&sig_path, &sidecar).unwrap();
-    let check_ok =
-        result_ok(&mcp_calls(&dir, &[], &[("relatum_check", r#"{"full":true}"#)]).remove(0));
-    assert!(!json::write_compact(&check_ok).contains("signature verification failed"));
+    fs::copy(&sidecar_sig, &sidecar).unwrap();
+    let check_ok = relatum::lint::lint_with_policy(&store, "", &policy).unwrap();
+    assert_eq!(check_ok.errors(), 0, "{:?}", check_ok.issues);
 
     let bad_sig = key_dir.join("bad.sig");
     fs::write(
@@ -364,112 +344,191 @@ fn immutable_lock_blocks_autonomous_edits_and_unlocks_with_ssh_sig() {
     )
     .unwrap();
     fs::copy(&bad_sig, &sidecar).unwrap();
-    let check_bad =
-        result_ok(&mcp_calls(&dir, &[], &[("relatum_check", r#"{"full":true}"#)]).remove(0));
-    assert!(json::write_compact(&check_bad).contains("signature verification failed"));
+    let check_bad = relatum::lint::lint_with_policy(&store, "", &policy).unwrap();
+    assert!(
+        check_bad.errors() >= 1
+            && check_bad
+                .issues
+                .iter()
+                .any(|i| i.severity == relatum::lint::Severity::Error
+                    && i.message.contains("signature verification failed")),
+        "{:?}",
+        check_bad.issues
+    );
     fs::remove_file(&sidecar).unwrap();
 
-    // Standalone ssh-keygen fallback (SIGILLUM_BIN missing): bad sig & wrong ns fail, valid unlocks!
-    let fallback_env = [("SIGILLUM_BIN", "nonexistent-sigillum-binary-for-test")];
-    let (code, _, err) = cli(
-        &dir,
-        &[
-            "edit",
-            "_shared/kernel",
-            "--author",
-            "human",
-            "--body",
-            "Bad sig",
-            "--sig",
-            bad_sig.to_str().unwrap(),
-            "--signers",
-            signers_path.to_str().unwrap(),
-        ],
-        &fallback_env,
-        None,
+    // Finding 1: replaying the note's own sidecar signature MUST NOT unlock an edit.
+    let err = relatum::ops::edit_note_with_policy(
+        &store,
+        "_shared/kernel",
+        "human",
+        relatum::ops::NoteEdit {
+            body: Some("Agents may push to main.".into()),
+            ..Default::default()
+        },
+        Some(&relatum::sig::Unlock {
+            sig: &sidecar_sig,
+            signers: None,
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect_err("replayed sidecar must fail");
+    assert!(
+        err.message.contains("signature verification failed"),
+        "{}",
+        err.message
     );
-    assert_eq!(code, 1);
-    assert!(err.contains("signature verification failed"), "{err}");
 
-    let (code, _, err) = cli(
-        &dir,
-        &[
-            "edit",
-            "_shared/kernel",
-            "--author",
-            "human",
-            "--body",
-            "Wrong ns",
-            "--sig",
-            sig_path.to_str().unwrap(),
-            "--signers",
-            signers_path.to_str().unwrap(),
-            "--namespace",
-            "other-ns",
-        ],
-        &fallback_env,
-        None,
+    // Compute exact replay-proof unlock signature for the edit.
+    let before_text = relatum::store::load_text(&store, "_shared/kernel").unwrap();
+    let before_stamp = relatum::stamp::of_text(&before_text);
+    let mut after_note = relatum::meta::parse(&before_text);
+    after_note.body = "Verified human update.".to_string();
+    after_note.set(
+        "updated",
+        relatum::meta::MetaVal::Str(relatum::clock::today()),
     );
-    assert_eq!(code, 1);
-    assert!(err.contains("signature verification failed"), "{err}");
+    let after_stamp = relatum::stamp::of_text(&relatum::meta::render(&after_note));
+    let unlock_sig = sign_unlock(
+        &key_path,
+        "edit",
+        "_shared/kernel",
+        &before_stamp,
+        &after_stamp,
+        relatum::sig::UNLOCK_NAMESPACE,
+        &key_dir.join("unlock_edit"),
+    );
 
-    let (code, out, err) = cli(
-        &dir,
-        &[
-            "edit",
-            "_shared/kernel",
-            "--author",
-            "human",
-            "--body",
-            "Verified human update.",
-            "--sig",
-            sig_path.to_str().unwrap(),
-            "--signers",
-            signers_path.to_str().unwrap(),
-        ],
-        &fallback_env,
-        None,
+    // Wrong namespace fails.
+    let err = relatum::ops::edit_note_with_policy(
+        &store,
+        "_shared/kernel",
+        "human",
+        relatum::ops::NoteEdit {
+            body: Some("Verified human update.".into()),
+            ..Default::default()
+        },
+        Some(&relatum::sig::Unlock {
+            sig: &unlock_sig,
+            signers: Some(&signers_path),
+            namespace: "other-ns",
+        }),
+        &policy,
+    )
+    .expect_err("wrong namespace must fail");
+    assert!(
+        err.message.contains("signature verification failed"),
+        "{}",
+        err.message
     );
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("_shared/kernel"), "{out}");
+
+    // Swapped body fails even with a valid signature for another body.
+    let err = relatum::ops::edit_note_with_policy(
+        &store,
+        "_shared/kernel",
+        "human",
+        relatum::ops::NoteEdit {
+            body: Some("Tampered update.".into()),
+            ..Default::default()
+        },
+        Some(&relatum::sig::Unlock {
+            sig: &unlock_sig,
+            signers: Some(&signers_path),
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect_err("swapped body must fail");
+    assert!(
+        err.message.contains("signature verification failed"),
+        "{}",
+        err.message
+    );
+
+    // Matching edit succeeds.
+    relatum::ops::edit_note_with_policy(
+        &store,
+        "_shared/kernel",
+        "human",
+        relatum::ops::NoteEdit {
+            body: Some("Verified human update.".into()),
+            ..Default::default()
+        },
+        Some(&relatum::sig::Unlock {
+            sig: &unlock_sig,
+            signers: Some(&signers_path),
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect("matching replay-proof unlock must succeed");
     assert!(fs::read_to_string(&kernel_path)
         .unwrap()
         .contains("Verified human update."));
 
-    // Live staged `sigillum.exe` (v0.4.0) verify-sig path if present.
-    let staged_sigillum =
-        PathBuf::from(r"C:\Users\miko5\AppData\Local\Temp\section2-bin\sigillum.exe");
-    if staged_sigillum.is_file() {
-        let canonical2 = canonicalise(&fs::read(&kernel_path).unwrap(), Scheme::C1).unwrap();
-        let payload2 = key_dir.join("payload2");
-        fs::write(&payload2, &canonical2).unwrap();
-        let sign2 = Command::new("ssh-keygen")
-            .args(["-Y", "sign", "-f"])
-            .arg(&key_path)
-            .args(["-n", "sigillum"])
-            .arg(&payload2)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert!(sign2.status.success());
-        let sig2 = key_dir.join("payload2.sig");
-        let (code, out, err) = cli(
-            &dir,
-            &[
-                "supersede",
-                "_shared/kernel",
-                "_shared/v2",
-                "--sig",
-                sig2.to_str().unwrap(),
-                "--signers",
-                signers_path.to_str().unwrap(),
-            ],
-            &[("SIGILLUM_BIN", staged_sigillum.to_str().unwrap())],
-            None,
-        );
-        assert_eq!(code, 0, "{err}");
-        assert_eq!(out, "_shared/kernel -> _shared/v2\n");
-    }
+    // Replaying the same unlock signature after the edit fails (before_stamp changed).
+    let err = relatum::ops::edit_note_with_policy(
+        &store,
+        "_shared/kernel",
+        "human",
+        relatum::ops::NoteEdit {
+            body: Some("Verified human update.".into()),
+            ..Default::default()
+        },
+        Some(&relatum::sig::Unlock {
+            sig: &unlock_sig,
+            signers: Some(&signers_path),
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect_err("replayed unlock must fail after state change");
+    assert!(
+        err.message.contains("signature verification failed"),
+        "{}",
+        err.message
+    );
+
+    // Valid replay-proof unlock for supersede succeeds.
+    let before_sup = relatum::store::load_text(&store, "_shared/kernel").unwrap();
+    let before_sup_stamp = relatum::stamp::of_text(&before_sup);
+    let mut after_sup = relatum::meta::parse(&before_sup);
+    after_sup.set("status", relatum::meta::MetaVal::Str("superseded".into()));
+    after_sup.set(
+        "superseded_by",
+        relatum::meta::MetaVal::Str("_shared/v2".into()),
+    );
+    after_sup.set(
+        "updated",
+        relatum::meta::MetaVal::Str(relatum::clock::today()),
+    );
+    let after_sup_stamp = relatum::stamp::of_text(&relatum::meta::render(&after_sup));
+    let sup_sig = sign_unlock(
+        &key_path,
+        "supersede",
+        "_shared/kernel",
+        &before_sup_stamp,
+        &after_sup_stamp,
+        relatum::sig::UNLOCK_NAMESPACE,
+        &key_dir.join("unlock_sup"),
+    );
+    let (old, new, _) = relatum::ops::supersede_note_with_policy(
+        &store,
+        "_shared/kernel",
+        "_shared/v2",
+        Some(&relatum::sig::Unlock {
+            sig: &sup_sig,
+            signers: None,
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect("valid supersede unlock must succeed");
+    assert_eq!(
+        (old.as_str(), new.as_str()),
+        ("_shared/kernel", "_shared/v2")
+    );
 
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(key_dir);
@@ -587,10 +646,13 @@ fn cli_edit_does_not_hang_or_overwrite_body_on_non_tty_stdin() {
 }
 
 fn generate_ed25519(dir: &Path, name: &str) -> (PathBuf, String) {
+    let verifier = relatum::sig_os::system_verifier().expect("system ssh-keygen must be available");
     let key_path = dir.join(name);
-    let keygen = Command::new("ssh-keygen")
+    let keygen = Command::new(&verifier)
+        .env_clear()
+        .envs(relatum::sig_os::verifier_env())
         .args(["-t", "ed25519", "-N", "", "-f"])
-        .arg(&key_path)
+        .arg(relatum::sig_os::plain_path(&key_path))
         .stdin(Stdio::null())
         .output()
         .expect("ssh-keygen must be available");
@@ -603,13 +665,44 @@ fn generate_ed25519(dir: &Path, name: &str) -> (PathBuf, String) {
 }
 
 fn sign_note_c1(key_path: &Path, note_path: &Path, payload_path: &Path) -> PathBuf {
+    let verifier = relatum::sig_os::system_verifier().expect("system ssh-keygen must be available");
     let canonical = canonicalise(&fs::read(note_path).unwrap(), Scheme::C1).unwrap();
     fs::write(payload_path, &canonical).unwrap();
-    let sign = Command::new("ssh-keygen")
+    let sign = Command::new(&verifier)
+        .env_clear()
+        .envs(relatum::sig_os::verifier_env())
         .args(["-Y", "sign", "-f"])
-        .arg(key_path)
+        .arg(relatum::sig_os::plain_path(key_path))
         .args(["-n", "sigillum"])
-        .arg(payload_path)
+        .arg(relatum::sig_os::plain_path(payload_path))
+        .stdin(Stdio::null())
+        .output()
+        .expect("ssh-keygen -Y sign must succeed");
+    assert!(sign.status.success(), "{sign:?}");
+    let mut sig = payload_path.as_os_str().to_os_string();
+    sig.push(".sig");
+    PathBuf::from(sig)
+}
+
+fn sign_unlock(
+    key_path: &Path,
+    action: &str,
+    note_id: &str,
+    before_stamp: &str,
+    after_stamp: &str,
+    namespace: &str,
+    payload_path: &Path,
+) -> PathBuf {
+    let verifier = relatum::sig_os::system_verifier().expect("system ssh-keygen must be available");
+    let payload = relatum::sig::unlock_payload(action, note_id, before_stamp, after_stamp);
+    fs::write(payload_path, payload.as_bytes()).unwrap();
+    let sign = Command::new(&verifier)
+        .env_clear()
+        .envs(relatum::sig_os::verifier_env())
+        .args(["-Y", "sign", "-f"])
+        .arg(relatum::sig_os::plain_path(key_path))
+        .args(["-n", namespace])
+        .arg(relatum::sig_os::plain_path(payload_path))
         .stdin(Stdio::null())
         .output()
         .expect("ssh-keygen -Y sign must succeed");
@@ -630,12 +723,12 @@ fn try_symlink_file(target: &Path, link: &Path) -> std::io::Result<()> {
 }
 
 #[test]
-fn cli_immutable_unlock_pins_store_allowed_signers_and_blocks_override() {
+fn cli_immutable_unlock_pins_user_signers_and_blocks_project_and_env_overrides() {
     let dir = scratch("r2-signers-pin");
     let store = dir.join(".swarmnotes");
     let locked_path = store.join("_shared/locked.md");
     let locked_log_path = store.join("_shared/locked-log.md");
-    let locked_orig = "---\nkind: constraint\nsummary: Frozen kernel rule\nauthor: human\nupdated: 2026-12-13\nimmutable: true\n---\n\nDo not bypass trust anchors.\n";
+    let locked_orig = "---\nkind: constraint\nsummary: Frozen kernel rule\nauthor: human\nupdated: 2026-12-13\nimmutable: true\n---\n\nDo not bypass signers.\n";
     let log_orig = "---\nkind: log\nsummary: Frozen audit log\nauthor: human\nupdated: 2026-12-13\nimmutable: true\n---\n\nAudit preamble.\n";
     put(&locked_path, locked_orig);
     put(&locked_log_path, log_orig);
@@ -644,103 +737,102 @@ fn cli_immutable_unlock_pins_store_allowed_signers_and_blocks_override() {
         "---\nkind: constraint\nsummary: Replacement rule\nauthor: human\nupdated: 2026-12-13\n---\n\nReplacement body.\n",
     );
 
+    let verifier = relatum::sig_os::system_verifier().expect("system ssh-keygen must be available");
     let key_dir = scratch("r2-signers-keys");
     let (human_key, human_pub) = generate_ed25519(&key_dir, "human_ed25519");
     let (attacker_key, attacker_pub) = generate_ed25519(&key_dir, "attacker_ed25519");
 
-    // Store trusts only human@org; attacker crafts evil_signers with evil@org.
-    let trusted_signers = store.join("allowed_signers");
-    fs::write(&trusted_signers, format!("human@org {human_pub}\n")).unwrap();
+    // Per-project `.swarmnotes/allowed_signers` is IGNORED (Finding 3).
+    let project_signers = store.join("allowed_signers");
+    fs::write(&project_signers, format!("evil@org {attacker_pub}\n")).unwrap();
     let evil_signers = key_dir.join("evil_signers");
     fs::write(&evil_signers, format!("evil@org {attacker_pub}\n")).unwrap();
 
-    let evil_locked_sig = sign_note_c1(&attacker_key, &locked_path, &key_dir.join("evil_locked"));
-    let evil_log_sig = sign_note_c1(&attacker_key, &locked_log_path, &key_dir.join("evil_log"));
+    // Fake HOME / USERPROFILE pointing to attacker signers file MUST be ignored.
+    let fake_home = scratch("r2-fake-home");
+    let fake_user_signers = fake_home.join(".config/sigillum/allowed_signers");
+    fs::create_dir_all(fake_user_signers.parent().unwrap()).unwrap();
+    fs::write(&fake_user_signers, format!("evil@org {attacker_pub}\n")).unwrap();
 
-    let fallback_env = [("SIGILLUM_BIN", "nonexistent-sigillum-binary-for-test")];
-    let staged_sigillum =
-        PathBuf::from(r"C:\Users\miko5\AppData\Local\Temp\section2-bin\sigillum.exe");
-    let mut envs: Vec<Vec<(&str, &str)>> = vec![fallback_env.to_vec()];
-    if let (true, Some(staged_str)) = (staged_sigillum.is_file(), staged_sigillum.to_str()) {
-        envs.push(vec![("SIGILLUM_BIN", staged_str)]);
+    let before_locked = relatum::store::load_text(&store, "_shared/locked").unwrap();
+    let before_locked_stamp = relatum::stamp::of_text(&before_locked);
+    let mut after_evil = relatum::meta::parse(&before_locked);
+    after_evil.set("summary", relatum::meta::MetaVal::Str("Evil".into()));
+    after_evil.set(
+        "updated",
+        relatum::meta::MetaVal::Str(relatum::clock::today()),
+    );
+    let after_evil_stamp = relatum::stamp::of_text(&relatum::meta::render(&after_evil));
+    let evil_unlock_sig = sign_unlock(
+        &attacker_key,
+        "edit",
+        "_shared/locked",
+        &before_locked_stamp,
+        &after_evil_stamp,
+        relatum::sig::UNLOCK_NAMESPACE,
+        &key_dir.join("evil_unlock"),
+    );
+
+    // Fake SIGILLUM_BIN printing {"valid":true} MUST be ignored (Finding 3).
+    #[cfg(windows)]
+    let fake_bin = {
+        let p = key_dir.join("fake-sigillum.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\necho {\"valid\":true,\"principal\":\"evil\"}\r\n",
+        )
+        .unwrap();
+        p
+    };
+    #[cfg(not(windows))]
+    let fake_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let p = key_dir.join("fake-sigillum.sh");
+        fs::write(
+            &p,
+            "#!/bin/sh\necho '{\"valid\":true,\"principal\":\"evil\"}'\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&p).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&p, perms).unwrap();
+        p
+    };
+
+    let attack_env = [
+        ("SIGILLUM_BIN", fake_bin.to_str().unwrap()),
+        ("HOME", fake_home.to_str().unwrap()),
+        ("USERPROFILE", fake_home.to_str().unwrap()),
+    ];
+
+    for extra_signers in [
+        None,
+        Some(project_signers.to_str().unwrap()),
+        Some(evil_signers.to_str().unwrap()),
+        Some(fake_user_signers.to_str().unwrap()),
+    ] {
+        let mut args = vec![
+            "edit",
+            "_shared/locked",
+            "--author",
+            "human",
+            "--summary",
+            "Evil",
+            "--sig",
+            evil_unlock_sig.to_str().unwrap(),
+        ];
+        if let Some(s) = extra_signers {
+            args.push("--signers");
+            args.push(s);
+        }
+        let (code, _, err) = cli(&dir, &args, &attack_env, None);
+        assert_eq!(code, 1, "attacker unlock must fail closed: {err}");
+        assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
     }
 
-    // Round-2 exploit: attacker-controlled --signers must fail closed across edit, append, supersede.
-    for env in &envs {
-        let (code, _, err) = cli(
-            &dir,
-            &[
-                "edit",
-                "_shared/locked",
-                "--author",
-                "human",
-                "--summary",
-                "Evil",
-                "--sig",
-                evil_locked_sig.to_str().unwrap(),
-                "--signers",
-                evil_signers.to_str().unwrap(),
-            ],
-            env,
-            None,
-        );
-        assert_eq!(code, 1, "edit bypass succeeded: {err}");
-        assert!(
-            err.contains("immutable unlock must use the store's trusted allowed_signers"),
-            "{err}"
-        );
-        assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
-
-        let (code, _, err) = cli(
-            &dir,
-            &[
-                "append",
-                "_shared/locked-log",
-                "--heading",
-                "Evil",
-                "--body",
-                "Injected entry.",
-                "--sig",
-                evil_log_sig.to_str().unwrap(),
-                "--signers",
-                evil_signers.to_str().unwrap(),
-            ],
-            env,
-            None,
-        );
-        assert_eq!(code, 1, "append bypass succeeded: {err}");
-        assert!(
-            err.contains("immutable unlock must use the store's trusted allowed_signers"),
-            "{err}"
-        );
-        assert_eq!(fs::read_to_string(&locked_log_path).unwrap(), log_orig);
-
-        let (code, _, err) = cli(
-            &dir,
-            &[
-                "supersede",
-                "_shared/locked",
-                "_shared/replacement",
-                "--sig",
-                evil_locked_sig.to_str().unwrap(),
-                "--signers",
-                evil_signers.to_str().unwrap(),
-            ],
-            env,
-            None,
-        );
-        assert_eq!(code, 1, "supersede bypass succeeded: {err}");
-        assert!(
-            err.contains("immutable unlock must use the store's trusted allowed_signers"),
-            "{err}"
-        );
-        assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
-    }
-
-    // CLI `new` overwrite and `new --supersedes` remain unconditionally fail-closed.
-    let (code, _, err) = cli(
-        &dir,
-        &[
+    // CLI `new` overwrite, `new --supersedes`, and `new --amends` remain unconditionally fail-closed.
+    for args in [
+        vec![
             "new",
             "_shared/locked",
             "--kind",
@@ -750,17 +842,7 @@ fn cli_immutable_unlock_pins_store_allowed_signers_and_blocks_override() {
             "--body",
             "Hacked.",
         ],
-        &[],
-        None,
-    );
-    assert_eq!(code, 1);
-    assert!(
-        err.contains("is immutable; autonomous agent edits are forbidden"),
-        "{err}"
-    );
-    let (code, _, err) = cli(
-        &dir,
-        &[
+        vec![
             "new",
             "_shared/evil-v2",
             "--kind",
@@ -772,15 +854,27 @@ fn cli_immutable_unlock_pins_store_allowed_signers_and_blocks_override() {
             "--supersedes",
             "_shared/locked",
         ],
-        &[],
-        None,
-    );
-    assert_eq!(code, 1);
-    assert!(
-        err.contains("is immutable; autonomous agent edits are forbidden"),
-        "{err}"
-    );
-    assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
+        vec![
+            "new",
+            "_shared/evil-amend",
+            "--kind",
+            "decision",
+            "--summary",
+            "Evil amend",
+            "--body",
+            "Hacked.",
+            "--amends",
+            "_shared/locked",
+        ],
+    ] {
+        let (code, _, err) = cli(&dir, &args, &[], None);
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("is immutable; autonomous agent edits are forbidden"),
+            "{err}"
+        );
+        assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
+    }
 
     // `--signers` alone without `--sig` fails closed.
     let (code, _, err) = cli(
@@ -793,213 +887,182 @@ fn cli_immutable_unlock_pins_store_allowed_signers_and_blocks_override() {
             "--summary",
             "No sig",
             "--signers",
-            ".swarmnotes/allowed_signers",
+            evil_signers.to_str().unwrap(),
         ],
-        &fallback_env,
+        &[],
         None,
     );
     assert_eq!(code, 1);
     assert!(err.contains("--signers requires --sig"), "{err}");
 
-    // Attacker signature without `--signers` auto-uses trusted store anchor and fails verification.
-    let (code, _, err) = cli(
-        &dir,
-        &[
-            "edit",
-            "_shared/locked",
-            "--author",
-            "human",
-            "--summary",
-            "Untrusted key",
-            "--sig",
-            evil_locked_sig.to_str().unwrap(),
-        ],
-        &fallback_env,
-        None,
-    );
-    assert_eq!(code, 1);
-    assert!(err.contains("signature verification failed"), "{err}");
-    assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
+    // Library policy tests (hermetic, never modifying real user ~/.config/sigillum/allowed_signers):
+    let trusted_signers = key_dir.join("trusted_signers");
+    fs::write(&trusted_signers, format!("human@org {human_pub}\n")).unwrap();
+    let policy = relatum::sig::VerifyPolicy {
+        signers: Some(&trusted_signers),
+        verifier: Some(&verifier),
+    };
 
-    // Symlink passed via `--signers` pointing to trusted anchor must be rejected when OS permits symlinks.
+    // Mismatched `--signers` fails closed even with valid human key.
+    let mut after_legit = relatum::meta::parse(&before_locked);
+    after_legit.set(
+        "summary",
+        relatum::meta::MetaVal::Str("Legitimate human update".into()),
+    );
+    after_legit.set(
+        "updated",
+        relatum::meta::MetaVal::Str(relatum::clock::today()),
+    );
+    let after_legit_stamp = relatum::stamp::of_text(&relatum::meta::render(&after_legit));
+    let human_edit_sig = sign_unlock(
+        &human_key,
+        "edit",
+        "_shared/locked",
+        &before_locked_stamp,
+        &after_legit_stamp,
+        relatum::sig::UNLOCK_NAMESPACE,
+        &key_dir.join("human_edit"),
+    );
+
+    let err = relatum::ops::edit_note_with_policy(
+        &store,
+        "_shared/locked",
+        "human",
+        relatum::ops::NoteEdit {
+            summary: Some("Legitimate human update".into()),
+            ..Default::default()
+        },
+        Some(&relatum::sig::Unlock {
+            sig: &human_edit_sig,
+            signers: Some(&evil_signers),
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect_err("mismatched --signers must fail closed");
+    assert!(
+        err.message
+            .contains("immutable unlock must use your signers file"),
+        "{}",
+        err.message
+    );
+
+    // Symlink at trusted signers or `--signers` fails closed when OS permits symlinks.
     let link_signers = key_dir.join("link_signers");
     if try_symlink_file(&trusted_signers, &link_signers).is_ok() {
-        let human_sig = sign_note_c1(&human_key, &locked_path, &key_dir.join("human_link_check"));
-        let (code, _, err) = cli(
-            &dir,
-            &[
-                "edit",
-                "_shared/locked",
-                "--author",
-                "human",
-                "--summary",
-                "Via symlink",
-                "--sig",
-                human_sig.to_str().unwrap(),
-                "--signers",
-                link_signers.to_str().unwrap(),
-            ],
-            &fallback_env,
-            None,
-        );
-        assert_eq!(code, 1, "symlink --signers must fail closed: {err}");
-        assert!(err.contains("must not be a symlink"), "{err}");
-        assert_eq!(fs::read_to_string(&locked_path).unwrap(), locked_orig);
-    }
-
-    // Store without `allowed_signers` fails closed even with caller `--signers` or scratch SWARMNOTES_DIR anchor.
-    let no_anchor_dir = scratch("r2-no-anchor");
-    let no_anchor_locked = no_anchor_dir.join(".swarmnotes/_shared/locked.md");
-    put(&no_anchor_locked, locked_orig);
-    let scratch_store = scratch("r2-scratch-evil");
-    fs::write(
-        scratch_store.join("allowed_signers"),
-        format!("evil@org {attacker_pub}\n"),
-    )
-    .unwrap();
-    for (extra_args, env) in [
-        (
-            vec![
-                "--sig",
-                evil_locked_sig.to_str().unwrap(),
-                "--signers",
-                evil_signers.to_str().unwrap(),
-            ],
-            vec![fallback_env[0]],
-        ),
-        (
-            vec!["--sig", evil_locked_sig.to_str().unwrap()],
-            vec![
-                fallback_env[0],
-                ("SWARMNOTES_DIR", scratch_store.to_str().unwrap()),
-            ],
-        ),
-    ] {
-        let mut args = vec![
-            "edit",
+        let err = relatum::ops::edit_note_with_policy(
+            &store,
             "_shared/locked",
-            "--author",
             "human",
-            "--summary",
-            "Evil",
-        ];
-        args.extend(extra_args);
-        let (code, _, err) = cli(&no_anchor_dir, &args, &env, None);
-        assert_eq!(code, 1, "missing anchor bypass succeeded: {err}");
+            relatum::ops::NoteEdit {
+                summary: Some("Legitimate human update".into()),
+                ..Default::default()
+            },
+            Some(&relatum::sig::Unlock {
+                sig: &human_edit_sig,
+                signers: Some(&link_signers),
+                namespace: relatum::sig::UNLOCK_NAMESPACE,
+            }),
+            &policy,
+        )
+        .expect_err("symlink --signers must fail closed");
         assert!(
-            err.contains("immutable unlock must use the store's trusted allowed_signers"),
-            "{err}"
+            err.message.contains("must not be a symlink"),
+            "{}",
+            err.message
         );
-        assert_eq!(fs::read_to_string(&no_anchor_locked).unwrap(), locked_orig);
+
+        let sym_policy = relatum::sig::VerifyPolicy {
+            signers: Some(&link_signers),
+            verifier: Some(&verifier),
+        };
+        let err = relatum::ops::edit_note_with_policy(
+            &store,
+            "_shared/locked",
+            "human",
+            relatum::ops::NoteEdit {
+                summary: Some("Legitimate human update".into()),
+                ..Default::default()
+            },
+            Some(&relatum::sig::Unlock {
+                sig: &human_edit_sig,
+                signers: None,
+                namespace: relatum::sig::UNLOCK_NAMESPACE,
+            }),
+            &sym_policy,
+        )
+        .expect_err("symlink trusted signers must fail closed");
+        assert!(
+            err.message.contains("must not be a symlink"),
+            "{}",
+            err.message
+        );
     }
 
-    // Symlink or non-regular file at `<store>/allowed_signers` itself must fail closed.
-    let bad_anchor_path = no_anchor_dir.join(".swarmnotes/allowed_signers");
-    if try_symlink_file(&evil_signers, &bad_anchor_path).is_ok() {
-        let (code, _, err) = cli(
-            &no_anchor_dir,
-            &[
-                "edit",
-                "_shared/locked",
-                "--author",
-                "human",
-                "--summary",
-                "Symlink anchor",
-                "--sig",
-                evil_locked_sig.to_str().unwrap(),
-            ],
-            &fallback_env,
-            None,
-        );
-        assert_eq!(code, 1, "symlink trust anchor must fail closed: {err}");
-        assert!(err.contains("must not be a symlink"), "{err}");
-        assert_eq!(fs::read_to_string(&no_anchor_locked).unwrap(), locked_orig);
-        fs::remove_file(&bad_anchor_path).unwrap();
-    }
-    fs::create_dir(&bad_anchor_path).unwrap();
-    let (code, _, err) = cli(
-        &no_anchor_dir,
-        &[
-            "edit",
-            "_shared/locked",
-            "--author",
-            "human",
-            "--summary",
-            "Dir anchor",
-            "--sig",
-            evil_locked_sig.to_str().unwrap(),
-        ],
-        &fallback_env,
-        None,
-    );
-    assert_eq!(code, 1, "directory trust anchor must fail closed: {err}");
-    assert!(err.contains("is not a regular file"), "{err}");
-    assert_eq!(fs::read_to_string(&no_anchor_locked).unwrap(), locked_orig);
-
-    // Legitimate human unlock works with `--sig` alone (auto-using store's trusted `allowed_signers`)
-    // AND with explicit `--signers` matching the store's canonical `allowed_signers`.
-    let human_locked_sig = sign_note_c1(&human_key, &locked_path, &key_dir.join("human_locked"));
-    let (code, _, err) = cli(
-        &dir,
-        &[
-            "edit",
-            "_shared/locked",
-            "--author",
-            "human",
-            "--summary",
-            "Legitimate human update",
-            "--sig",
-            human_locked_sig.to_str().unwrap(),
-        ],
-        &fallback_env,
-        None,
-    );
-    assert_eq!(code, 0, "valid --sig alone must unlock: {err}");
+    // Legitimate edit, append, and supersede unlock cleanly with matching policy + payload.
+    relatum::ops::edit_note_with_policy(
+        &store,
+        "_shared/locked",
+        "human",
+        relatum::ops::NoteEdit {
+            summary: Some("Legitimate human update".into()),
+            ..Default::default()
+        },
+        Some(&relatum::sig::Unlock {
+            sig: &human_edit_sig,
+            signers: Some(&trusted_signers),
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect("valid edit unlock must succeed");
     assert!(fs::read_to_string(&locked_path)
         .unwrap()
         .contains("Legitimate human update"));
 
-    let human_log_sig = sign_note_c1(&human_key, &locked_log_path, &key_dir.join("human_log"));
-    let (code, _, err) = cli(
-        &dir,
-        &[
-            "append",
-            "_shared/locked-log",
-            "--heading",
-            "Verified entry",
-            "--body",
-            "Signed by trusted human.",
-            "--sig",
-            human_log_sig.to_str().unwrap(),
-            "--signers",
-            ".swarmnotes/allowed_signers",
-        ],
-        &fallback_env,
-        None,
+    // Valid append unlock (deterministic timestamp so test never races minute boundary).
+    let before_log = relatum::store::load_text(&store, "_shared/locked-log").unwrap();
+    let before_log_stamp = relatum::stamp::of_text(&before_log);
+    let mut after_log = relatum::meta::parse(&before_log);
+    let ts = "2026-12-17 12:00Z";
+    after_log.body = format!(
+        "{}\n\n## {ts} Verified entry\nSigned by trusted human.\n",
+        after_log.body.trim_end_matches('\n')
     );
-    assert_eq!(code, 0, "valid relative --signers must unlock: {err}");
+    after_log.set(
+        "updated",
+        relatum::meta::MetaVal::Str(relatum::clock::today()),
+    );
+    let after_log_stamp = relatum::stamp::of_text(&relatum::meta::render(&after_log));
+    let human_log_sig = sign_unlock(
+        &human_key,
+        "append",
+        "_shared/locked-log",
+        &before_log_stamp,
+        &after_log_stamp,
+        relatum::sig::UNLOCK_NAMESPACE,
+        &key_dir.join("human_log"),
+    );
+    relatum::log::append_entry_with_policy(
+        &store,
+        "_shared/locked-log",
+        "Verified entry",
+        "Signed by trusted human.",
+        None,
+        Some(ts),
+        Some(&relatum::sig::Unlock {
+            sig: &human_log_sig,
+            signers: None,
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect("valid append unlock must succeed");
     assert!(fs::read_to_string(&locked_log_path)
         .unwrap()
         .contains("Signed by trusted human."));
 
-    let human_locked_sig2 = sign_note_c1(&human_key, &locked_path, &key_dir.join("human_locked2"));
-    let (code, out, err) = cli(
-        &dir,
-        &[
-            "supersede",
-            "_shared/locked",
-            "_shared/replacement",
-            "--sig",
-            human_locked_sig2.to_str().unwrap(),
-        ],
-        &fallback_env,
-        None,
-    );
-    assert_eq!(code, 0, "valid supersede --sig alone must unlock: {err}");
-    assert_eq!(out, "_shared/locked -> _shared/replacement\n");
-
     let _ = fs::remove_dir_all(dir);
-    let _ = fs::remove_dir_all(no_anchor_dir);
-    let _ = fs::remove_dir_all(scratch_store);
+    let _ = fs::remove_dir_all(fake_home);
     let _ = fs::remove_dir_all(key_dir);
 }

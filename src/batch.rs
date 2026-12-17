@@ -6,7 +6,7 @@ use crate::mcp_support::received;
 use crate::ops::{NewNote, TagsIn};
 
 /// The fields one note object may carry.
-pub const FIELDS: [&str; 7] = [
+pub const FIELDS: [&str; 8] = [
     "id",
     "kind",
     "summary",
@@ -14,6 +14,7 @@ pub const FIELDS: [&str; 7] = [
     "author",
     "tags",
     "supersedes",
+    "amends",
 ];
 const REQUIRED: [&str; 4] = ["id", "kind", "summary", "body"];
 
@@ -124,5 +125,6 @@ fn note_from_json(index: usize, item: &Value) -> Result<NewNote, ItemError> {
         author: optional("author")?,
         tags,
         supersedes: optional("supersedes")?,
+        amends: optional("amends")?,
     })
 }

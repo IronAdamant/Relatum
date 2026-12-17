@@ -87,15 +87,15 @@ pub fn tools(on: &dyn Fn(&str) -> bool) -> Value {
     let new = format!(
         "\
 Write a rule or decision every agent must follow, cited by id instead of\n\
-pasted into every brief; or a handoff, an api note, a finding, a failed attempt.\n\
+pasted into every brief; or a handoff, api note, finding, or attempt.\n\
 \n\
-kind: decision, constraint or convention (rules), context, format, finding,\n\
-attempt, or log (a running record{append}).\n\
-summary: one line, at most {max} characters. body: the fact, under ~300 words.\n\
-Fails if the id exists; supersedes (an id) replaces that note in the same call.\n\
-notes writes several notes in one call. The first note creates the store.\n",
+kind: decision, constraint, convention (rules), context, format, finding,\n\
+attempt, or log (running record{append}).\n\
+summary: one line (<= {max} chars). body: under ~300 words.\n\
+supersedes replaces an id; amends marks an older note amended_by this one.\n\
+notes writes a batch. First note creates the store.\n",
         append = named("append")
-            .map(|append| format!(" you add to with {append}"))
+            .map(|append| format!(" via {append}"))
             .unwrap_or_default(),
         max = SUMMARY_MAX,
     );
@@ -116,12 +116,11 @@ does both). Later reads of old follow to new; listings hide old unless\n\
 include_superseded.\n"
     );
     let get = "\
-Read notes by id: the ones a brief lists under Read first, your handoff after\n\
-a context refresh, another agent's api note. Follows superseded_by to the live\n\
-note. For a log, last: 2 returns only its last two sections (sections is the\n\
-count). Returns notes, and errors for ids that failed. Each note has its stamp.\n\
-A brief may pin a note as id@stamp (or pass expect): if the note changed since,\n\
-it comes back with changed_since_brief: true; re-read it before acting on it.\n";
+Read notes by id (ids list or single id): Read first notes, handoffs, api notes.\n\
+Follows superseded_by and shows amended by notices at top. For a log, last: 2\n\
+returns only its last two sections (sections is the count); #section anchors\n\
+return available_sections. Returns notes, errors for failed ids, and each stamp.\n\
+Pin as id@stamp or expect: a changed note sets changed_since_brief: true.\n";
     let ls = format!(
         "\
 What notes exist: id, kind, summary and status, for one scope (a folder such\n\
@@ -142,7 +141,7 @@ directory or at SWARMNOTES_DIR. Rarely needed: the first {new_tool} creates it.\
 Add to a log: a running record such as a lane's decisions or progress,\n\
 appended many times a day. Adds a section headed with the date and time (UTC)\n\
 and your heading; no length limit. Read the end back with {get_tool} and last: 2.\n\
-Create the log first with {new_tool} and kind log.\n"
+Creates the log (and store, if needed) on its first entry.\n"
     );
     json::arr(vec![
         tool("init", &init, init_schema(), false),
@@ -324,14 +323,31 @@ fn get_schema() -> Value {
         json::obj(vec![
             (
                 "ids",
-                json::obj(vec![
-                    (
-                        "items",
-                        json::obj(vec![("type", json::s("string"))]),
-                    ),
-                    ("title", json::s("Ids")),
-                    ("type", json::s("array")),
-                ]),
+                described(
+                    json::obj(vec![
+                        (
+                            "anyOf",
+                            json::arr(vec![
+                                json::obj(vec![
+                                    ("items", json::obj(vec![("type", json::s("string"))])),
+                                    ("type", json::s("array")),
+                                ]),
+                                json::obj(vec![("type", json::s("string"))]),
+                                json::obj(vec![("type", json::s("null"))]),
+                            ]),
+                        ),
+                        ("default", Value::Null),
+                        ("title", json::s("Ids")),
+                    ]),
+                    "List of note ids to read (e.g. [\"net/retry\"]), or a single id string.",
+                ),
+            ),
+            (
+                "id",
+                described(
+                    optional_str("Id"),
+                    "Single note id to read, alternative to ids.",
+                ),
             ),
             (
                 "include_superseded",
@@ -358,7 +374,7 @@ fn get_schema() -> Value {
                 ),
             ),
         ]),
-        &["ids"],
+        &[],
     )
 }
 
@@ -384,6 +400,13 @@ fn new_schema() -> Value {
         described(
             optional_str("Supersedes"),
             "Id of a live note this one replaces; it is marked superseded in the same call.",
+        ),
+    ));
+    properties.push((
+        "amends",
+        described(
+            optional_str("Amends"),
+            "Id of an older note this one amends; adds amended_by on that note in the same call.",
         ),
     ));
     properties.push((
@@ -466,6 +489,7 @@ fn note_item() -> Value {
                     json::obj(vec![("items", string()), ("type", json::s("array"))]),
                 ),
                 ("supersedes", string()),
+                ("amends", string()),
             ]),
         ),
         (
@@ -519,6 +543,13 @@ fn edit_schema() -> Value {
             (
                 "tags",
                 described(tags, "New tag slugs; [] removes the tags."),
+            ),
+            (
+                "amends",
+                described(
+                    optional_str("Amends"),
+                    "Id of an older note this one amends; adds amended_by on that note in the same call.",
+                ),
             ),
         ]),
         &["id", "author"],
@@ -590,6 +621,13 @@ fn append_schema() -> Value {
                 described(
                     str_prop("Body", None),
                     "The entry. Use ### for headings inside it.",
+                ),
+            ),
+            (
+                "summary",
+                summary_prop(
+                    optional_str("Summary"),
+                    "Optional one-line summary when the first append creates the log.",
                 ),
             ),
         ]),

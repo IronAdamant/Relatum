@@ -171,9 +171,10 @@ Second testing section.
     assert!(body0.contains("Use jitter on retries."));
     assert!(!body0.contains("## Testing Rules"));
     assert_eq!(
-        json::write_compact(notes[0].get("sections").unwrap()),
+        json::write_compact(notes[0].get("available_sections").unwrap()),
         r#"["error-handling-retries","testing-rules","testing-rules-1"]"#
     );
+    assert!(notes[0].get("sections").is_none());
 
     assert_eq!(
         notes[1].get("section").and_then(Value::as_str),
@@ -389,10 +390,8 @@ Always restore only the declared write scope paths and preserve unrelated develo
         !errors.contains("_shared/kernel#healthy-section"),
         "{errors}"
     );
-    assert!(
-        warnings.contains("section #tiny-section has 2 lines"),
-        "{warnings}"
-    );
+    // Short H2 sections are not warnings (Finding 12).
+    assert!(!warnings.contains("section #tiny-section"), "{warnings}");
     assert!(!warnings.contains("section #healthy-section"), "{warnings}");
     assert!(
         warnings.contains("duplicates _shared/kernel (8-gram Jaccard"),

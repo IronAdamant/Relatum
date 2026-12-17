@@ -36,6 +36,8 @@ pub struct Row {
     pub route_to: Option<Vec<String>>,
     /// True when the note sets `immutable: true`.
     pub immutable: bool,
+    /// Optional amending note ids (`amended_by`) from frontmatter.
+    pub amended_by: Option<Vec<String>>,
 }
 
 /// `ls` with bodies returns at most this many characters of one body. The
@@ -71,12 +73,39 @@ pub struct LsQuery {
     /// Also return each listed note's body, within `LS_BODY_MAX` and
     /// `LS_BODIES_TOTAL`.
     pub bodies: bool,
+    /// A scope that is not a folder is an empty listing that says why (or,
+    /// when it names a note, that note alone) instead of an error.
+    pub lenient_scope: bool,
 }
 
 pub struct Listing {
     pub rows: Vec<Row>,
     /// Matching notes left out by `limit`.
     pub more: usize,
+    /// One sentence when `rows` is empty: what was read and which filter
+    /// left nothing.
+    pub why_empty: Option<String>,
+    /// The scope named a note, not a folder: `rows` is that note alone.
+    pub scope_is_note: bool,
+}
+
+/// `rule` (or `rules`) as a kind filter: the three kinds a brief treats as
+/// rules every agent follows.
+pub const RULE_KINDS: &[&str] = &["constraint", "convention", "decision"];
+
+/// The kinds a `kind` filter keeps: the kind itself, or the rule kinds for
+/// `rule`. An error for anything else.
+pub fn kind_filter(kind: &str) -> NoteResult<&[&'static str]> {
+    if kind == "rule" || kind == "rules" {
+        return Ok(RULE_KINDS);
+    }
+    match KINDS.iter().position(|known| *known == kind) {
+        Some(at) => Ok(&KINDS[at..=at]),
+        None => Err(NoteError::new(format!(
+            "kind must be one of: {} (or rule, for decision, constraint and convention)",
+            grammar::joined(KINDS)
+        ))),
+    }
 }
 
 /// `--since` / `since`: a local date, or a date-time with or without a zone
@@ -151,6 +180,61 @@ pub fn checked_summary(summary: &str) -> NoteResult<&str> {
     Ok(summary)
 }
 
+/// A summary made to fit for a new note, so a long one never costs the
+/// writer the note: `summary` is one line of at most `SUMMARY_MAX`
+/// characters, and when the text given was longer or had several lines,
+/// `whole` is all of it (it becomes the first paragraph of the body) and
+/// `why` says what was done.
+pub struct Fitted {
+    pub summary: String,
+    pub whole: Option<String>,
+    pub why: Option<String>,
+}
+
+pub fn fit_summary(summary: &str) -> NoteResult<Fitted> {
+    let whole = summary.trim();
+    if whole.is_empty() {
+        return Err(NoteError::new("missing summary"));
+    }
+    let lines = whole.lines().filter(|line| !line.trim().is_empty()).count();
+    let first = whole
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(whole);
+    let len = first.chars().count();
+    if lines == 1 && len <= SUMMARY_MAX {
+        return Ok(Fitted {
+            summary: first.to_string(),
+            whole: None,
+            why: None,
+        });
+    }
+    let fitted = if len <= SUMMARY_MAX {
+        first.to_string()
+    } else {
+        // Cut at the last space that leaves room for the dots.
+        let head: String = first.chars().take(SUMMARY_MAX - 3).collect();
+        let cut = match head.rfind(char::is_whitespace) {
+            Some(at) if at > SUMMARY_MAX / 2 => head[..at].trim_end(),
+            _ => head.as_str(),
+        };
+        format!("{cut}...")
+    };
+    let what = if lines > 1 {
+        format!("summary had {lines} lines (it must be one): its first line is the summary")
+    } else {
+        format!("summary was {len} characters (the limit is {SUMMARY_MAX}): it was cut at a word")
+    };
+    Ok(Fitted {
+        summary: fitted,
+        whole: Some(whole.replace("\r\n", "\n").replace('\r', "\n")),
+        why: Some(format!(
+            "{what}, and the whole text is the first paragraph of the body"
+        )),
+    })
+}
+
 pub fn add_note(
     root: &Path,
     note_id: &str,
@@ -160,39 +244,50 @@ pub fn add_note(
     author: Option<&str>,
     tags: Option<TagsIn>,
 ) -> NoteResult<String> {
-    add_note_stamped(root, note_id, kind, summary, body, author, tags).map(|(id, _)| id)
-}
-
-/// `add_note`, also returning the new note's stamp (of the text written).
-pub fn add_note_stamped(
-    root: &Path,
-    note_id: &str,
-    kind: &str,
-    summary: &str,
-    body: &str,
-    author: Option<&str>,
-    tags: Option<TagsIn>,
-) -> NoteResult<(String, String)> {
-    let note = prepare_note(kind, summary, body, author, tags)?;
-    store::create(root, note_id, &note)?;
-    Ok((note_id.to_string(), stamp::of_text(&meta::render(&note))))
+    let item = NewNote {
+        id: note_id.to_string(),
+        kind: kind.to_string(),
+        summary: summary.to_string(),
+        body: body.to_string(),
+        author: author.map(str::to_string),
+        tags,
+        supersedes: None,
+        amends: None,
+    };
+    let mut added = add_notes(root, vec![item], false)?;
+    Ok(added.remove(0).id)
 }
 
 /// The checks `new` makes before it writes, in the order it makes them.
+/// The second value is what it changed to make the note fit, if anything.
 fn prepare_note(
     kind: &str,
     summary: &str,
     body: &str,
     author: Option<&str>,
     tags: Option<TagsIn>,
-) -> NoteResult<Note> {
+) -> NoteResult<(Note, Vec<String>)> {
     if !KINDS.contains(&kind) {
+        let rule = if kind == "rule" || kind == "rules" {
+            "; a rule is a decision, a constraint or a convention"
+        } else {
+            ""
+        };
         return Err(NoteError::new(format!(
-            "kind must be one of: {}",
+            "kind must be one of: {}{rule}",
             grammar::joined(KINDS)
         )));
     }
-    let summary = checked_summary(summary)?;
+    let fitted = fit_summary(summary)?;
+    let mut warnings = Vec::new();
+    let body = match &fitted.whole {
+        Some(whole) => {
+            warnings.extend(fitted.why.clone());
+            format!("{whole}\n\n{}", body.trim_start_matches('\n'))
+        }
+        None => body.to_string(),
+    };
+    let summary = fitted.summary.as_str();
     // A log may start empty: its sections come from append.
     if body.trim().is_empty() && kind != grammar::LOG_KIND {
         return Err(NoteError::new(
@@ -214,11 +309,14 @@ fn prepare_note(
     if !parsed.is_empty() {
         fields.push(("tags".into(), MetaVal::List(parsed)));
     }
-    Ok(Note {
-        fields,
-        body: body.to_string(),
-        header: None,
-    })
+    Ok((
+        Note {
+            fields,
+            body,
+            header: None,
+        },
+        warnings,
+    ))
 }
 
 /// One note for `add_notes`: the fields of `new`, plus the live note it
@@ -231,9 +329,10 @@ pub struct NewNote {
     pub author: Option<String>,
     pub tags: Option<TagsIn>,
     pub supersedes: Option<String>,
+    pub amends: Option<String>,
 }
 
-/// What `add_notes` wrote: each new id, and the old id it superseded.
+/// What `add_notes` wrote: each new id, and any old id it superseded or amended.
 pub struct Added {
     pub id: String,
     pub superseded: Option<String>,
@@ -241,6 +340,13 @@ pub struct Added {
     pub stamp: String,
     /// The superseded note's stamp after it was marked.
     pub superseded_stamp: Option<String>,
+    /// The older note amended by this note, if any.
+    pub amended: Option<String>,
+    /// The amended note's stamp after `amended_by` was written.
+    pub amended_stamp: Option<String>,
+    /// What was changed to make the note fit (a long summary cut), one
+    /// sentence each. Nothing the caller wrote is left out of the note.
+    pub warnings: Vec<String>,
 }
 
 /// A note `add_notes` will write, checked.
@@ -248,9 +354,13 @@ struct Planned {
     id: String,
     path: std::path::PathBuf,
     note: Note,
+    warnings: Vec<String>,
     /// The note it supersedes: id, path, the file's bytes as they were,
     /// and the rewritten text.
     old: Option<(String, std::path::PathBuf, Vec<u8>, String)>,
+    /// The note it amends: id, path, the file's bytes as they were,
+    /// and the rewritten text.
+    amended: Option<(String, std::path::PathBuf, Vec<u8>, String)>,
 }
 
 /// Write one or more notes, each optionally superseding a live note, all or
@@ -271,7 +381,7 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
     };
     let mut plan: Vec<Planned> = Vec::new();
     for (index, item) in notes.into_iter().enumerate() {
-        let note = prepare_note(
+        let (mut note, warnings) = prepare_note(
             &item.kind,
             &item.summary,
             &item.body,
@@ -320,11 +430,47 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
                 Some(plan_supersede(root, &old, &item.id, &plan).map_err(|err| at(index, err))?)
             }
         };
+        let amended = match item.amends.filter(|target| !target.is_empty()) {
+            None => None,
+            Some(target) => {
+                if old.as_ref().is_some_and(|(old_id, ..)| old_id == &target) {
+                    return Err(at(
+                        index,
+                        NoteError::new(format!(
+                            "amends: a note cannot both supersede and amend {target}"
+                        )),
+                    ));
+                }
+                if plan
+                    .iter()
+                    .any(|done| done.old.as_ref().is_some_and(|(seen, ..)| seen == &target))
+                {
+                    return Err(at(
+                        index,
+                        NoteError::new(format!(
+                            "amends: {target} is superseded by another note in this call"
+                        )),
+                    ));
+                }
+                let prev_after = plan.iter().rev().find_map(|done| {
+                    done.amended
+                        .as_ref()
+                        .filter(|(seen, ..)| seen == &target)
+                        .map(|(.., after)| after.as_str())
+                });
+                let planned = crate::amend::plan_target_amend(root, &target, &item.id, prev_after)
+                    .map_err(|err| at(index, err))?;
+                crate::amend::add_id_field(&mut note, "amends", &target);
+                Some(planned)
+            }
+        };
         plan.push(Planned {
             id: item.id,
             path,
             note,
+            warnings,
             old,
+            amended,
         });
     }
     let mut created: Vec<&Path> = Vec::new();
@@ -339,25 +485,42 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
     }
     let mut marked: Vec<(&Path, &[u8])> = Vec::new();
     for (index, item) in plan.iter().enumerate() {
-        let Some((old_id, old_path, before, after)) = &item.old else {
-            continue;
-        };
-        if let Err(err) = meta::write_note_file(old_path, after) {
-            undo(&created, &marked, &new_dirs);
-            return Err(at(
-                index,
-                NoteError::new(format!("could not supersede {old_id}: {err}")),
-            ));
+        if let Some((old_id, old_path, before, after)) = &item.old {
+            if let Err(err) = meta::write_note_file(old_path, after) {
+                undo(&created, &marked, &new_dirs);
+                return Err(at(
+                    index,
+                    NoteError::new(format!("could not supersede {old_id}: {err}")),
+                ));
+            }
+            marked.push((old_path, before));
         }
-        marked.push((old_path, before));
+        if let Some((target_id, target_path, before, after)) = &item.amended {
+            if let Err(err) = meta::write_note_file(target_path, after) {
+                undo(&created, &marked, &new_dirs);
+                return Err(at(
+                    index,
+                    NoteError::new(format!("could not amend {target_id}: {err}")),
+                ));
+            }
+            if !marked.iter().any(|(p, _)| *p == target_path.as_path()) {
+                marked.push((target_path, before));
+            }
+        }
     }
     Ok(plan
         .into_iter()
         .map(|item| Added {
             stamp: stamp::of_text(&meta::render(&item.note)),
             superseded_stamp: item.old.as_ref().map(|(.., after)| stamp::of_text(after)),
+            amended_stamp: item
+                .amended
+                .as_ref()
+                .map(|(.., after)| stamp::of_text(after)),
+            warnings: item.warnings,
             id: item.id,
             superseded: item.old.map(|(old, ..)| old),
+            amended: item.amended.map(|(target, ..)| target),
         })
         .collect())
 }
@@ -454,16 +617,8 @@ pub fn list_notes(
 }
 
 pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
-    let kind = query.kind.as_deref();
+    let kinds = query.kind.as_deref().map(kind_filter).transpose()?;
     let tag = query.tag.as_deref();
-    if let Some(kind) = kind {
-        if !KINDS.contains(&kind) {
-            return Err(NoteError::new(format!(
-                "kind must be one of: {}",
-                grammar::joined(KINDS)
-            )));
-        }
-    }
     if let Some(tag) = tag {
         if !grammar::valid_tag(tag) {
             return Err(NoteError::new(format!("invalid tag: {tag}")));
@@ -472,12 +627,31 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
     if query.limit == Some(0) {
         return Err(NoteError::new("limit must be at least 1"));
     }
+    let scope = query.scope.trim_matches('/');
     let timed = query.since.is_some() || query.details;
-    let mut found = store::walk_notes(root, query.scope.trim_matches('/'), timed)?;
+    let mut scope_is_note = false;
+    let mut found = if !query.lenient_scope || store::scope_exists(root, scope) {
+        store::walk_notes(root, scope, timed)?
+    } else if let Some(entry) = store::find_note(root, scope, timed) {
+        // The scope names a note: list that note, and say so.
+        scope_is_note = true;
+        vec![entry]
+    } else {
+        return Ok(Listing {
+            rows: Vec::new(),
+            more: 0,
+            why_empty: Some(no_such_scope(root, scope)),
+            scope_is_note: false,
+        });
+    };
+    // How many notes each filter left, for the sentence an empty answer gives.
+    let in_scope = found.len();
     if let Some(since) = query.since {
         // Filter on the walk's timestamps, before any note is opened.
         found.retain(|note| note.modified.map(clock::epoch_secs).unwrap_or(0) >= since);
     }
+    let after_since = found.len();
+    let (mut live, mut of_kind) = (0, 0);
     let paths: Vec<&Path> = found.iter().map(|note| note.path.as_path()).collect();
     let texts = meta::read_note_texts(&paths);
     let mut rows = Vec::new();
@@ -488,11 +662,16 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
         if status == "superseded" && !query.include_superseded {
             continue;
         }
-        if let Some(kind) = kind {
-            if note.get_str("kind") != Some(kind) {
+        live += 1;
+        if let Some(kinds) = kinds {
+            if !note
+                .get_str("kind")
+                .is_some_and(|kind| kinds.contains(&kind))
+            {
                 continue;
             }
         }
+        of_kind += 1;
         if let Some(tag) = tag {
             match note.get("tags") {
                 Some(MetaVal::List(tags)) if tags.iter().any(|item| item == tag) => {}
@@ -536,8 +715,46 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
             do_not_use_for: note.list_field("do_not_use_for"),
             route_to: note.list_field("route_to"),
             immutable: note.is_immutable(),
+            amended_by: {
+                let ids = crate::amend::ids_of(&note, "amended_by");
+                (!ids.is_empty()).then_some(ids)
+            },
         });
     }
+    let why_empty = rows.is_empty().then(|| {
+        let place = if scope.is_empty() {
+            "the store".to_string()
+        } else {
+            scope.to_string()
+        };
+        if in_scope == 0 {
+            match store::excluded_scope(root, scope) {
+                Some(why) => {
+                    format!("{place} is excluded from notes ({why}), so nothing in it is a note")
+                }
+                None => format!("{place} holds no notes"),
+            }
+        } else if after_since == 0 {
+            format!(
+                "{place} holds {in_scope} notes; none changed at or after the time given in since"
+            )
+        } else if live == 0 {
+            format!(
+                "{place} holds {after_since} notes here and all are superseded; \
+                 include_superseded (--all) lists them"
+            )
+        } else if of_kind == 0 {
+            format!(
+                "{place} holds {live} live notes; none has kind {}",
+                query.kind.as_deref().unwrap_or("?")
+            )
+        } else {
+            format!(
+                "{place} holds {of_kind} matching notes; none has the tag {}",
+                tag.unwrap_or("?")
+            )
+        }
+    });
     let mut more = 0;
     if let Some(limit) = query.limit {
         more = rows.len().saturating_sub(limit);
@@ -546,7 +763,95 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
     if query.bodies {
         cap_bodies(&mut rows);
     }
-    Ok(Listing { rows, more })
+    Ok(Listing {
+        rows,
+        more,
+        why_empty,
+        scope_is_note,
+    })
+}
+
+/// Why a scope that is not a folder lists nothing, in one sentence: what the
+/// store holds instead, and what would put notes there.
+fn no_such_scope(root: &Path, scope: &str) -> String {
+    let ids: Vec<String> = store::iter_notes(root, "")
+        .map(|found| found.into_iter().map(|(id, _)| id).collect())
+        .unwrap_or_default();
+    let mut tops: Vec<&str> = ids
+        .iter()
+        .filter_map(|id| id.split_once('/').map(|(top, _)| top))
+        .collect();
+    tops.dedup();
+    let holds = if tops.is_empty() {
+        format!("the store holds {} notes", ids.len())
+    } else {
+        let shown: Vec<&str> = tops.iter().take(8).copied().collect();
+        let more = if tops.len() > shown.len() {
+            ", ..."
+        } else {
+            ""
+        };
+        format!(
+            "the store holds {} notes under {}{more}",
+            ids.len(),
+            shown.join(", ")
+        )
+    };
+    if let Some(why) = store::excluded_scope(root, scope) {
+        return format!(
+            "{scope} is excluded from notes ({why}), so nothing in it is a note; {holds}"
+        );
+    }
+    if grammar::valid_id(scope) {
+        format!(
+            "there is no folder {scope} yet ({holds}); a note written with an id like {scope}/<slug> creates it"
+        )
+    } else {
+        format!("there is no folder {scope} ({holds}); list with no scope to see every note")
+    }
+}
+
+/// What to add to `no such note: <id>`: the ids it was most likely meant to
+/// be, or that it names a folder. `None` when nothing in the store is close.
+pub fn missing_note_hint(root: &Path, id: &str) -> Option<String> {
+    let ids: Vec<String> = store::iter_notes(root, "")
+        .ok()?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let below = format!("{id}/");
+    let inside = ids.iter().filter(|other| other.starts_with(&below)).count();
+    if inside > 0 {
+        return Some(format!(
+            "{id} is a folder of {inside} notes, not a note; list it as a scope to see their ids"
+        ));
+    }
+    let (parent, name) = id.rsplit_once('/').unwrap_or(("", id));
+    let mut close: Vec<(usize, &String)> = ids
+        .iter()
+        .filter_map(|other| {
+            let (other_parent, other_name) = other.rsplit_once('/').unwrap_or(("", other));
+            let apart = grammar::edit_distance(name, other_name);
+            let score = if other_name == name {
+                0
+            } else if other_parent == parent && apart <= 2.max(name.chars().count() / 4) {
+                apart
+            } else if other_parent == parent
+                && (other_name.starts_with(name) || name.starts_with(other_name))
+            {
+                4
+            } else {
+                return None;
+            };
+            Some((score, other))
+        })
+        .collect();
+    close.sort();
+    if close.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = close.iter().take(3).map(|(_, id)| id.as_str()).collect();
+    Some(format!("closest: {}", shown.join(", ")))
 }
 
 /// Cut each body to `LS_BODY_MAX` characters, then drop bodies once
@@ -580,6 +885,8 @@ pub struct Resolved {
     pub chain: Vec<String>,
     /// The final note's file text, for its stamp.
     pub text: String,
+    /// Notes that amend the final note (`amended_by`), with their summaries.
+    pub amended_by: Vec<crate::amend::AmendmentRef>,
 }
 
 impl Resolved {
@@ -643,11 +950,13 @@ pub fn resolve(root: &Path, note_id: &str) -> NoteResult<Resolved> {
         ));
     }
     let final_id = chain.last().cloned().unwrap_or_else(|| note_id.to_string());
+    let amended_by = crate::amend::resolve_amendments(root, &note);
     Ok(Resolved {
         final_id,
         note,
         chain,
         text,
+        amended_by,
     })
 }
 
@@ -728,10 +1037,21 @@ pub struct NoteEdit {
     pub body: Option<String>,
     /// An empty list removes the tags.
     pub tags: Option<Vec<String>>,
+    /// Id of an older note this note amends; writes `amended_by` on it too.
+    pub amends: Option<String>,
 }
 
-/// A small correction in place (SPEC section 5): new summary, body, or tags
-/// and today's `updated`. Only the note's author may edit it, and only
+/// Output of `edit_note_detailed`.
+#[derive(Debug)]
+pub struct Edited {
+    pub updated: String,
+    pub stamp: String,
+    /// `(target_id, target_new_stamp)` when `amends` updated an older note.
+    pub amended: Option<(String, String)>,
+}
+
+/// A small correction in place (SPEC section 5): new summary, body, tags, or
+/// amends and today's `updated`. Only the note's author may edit it, and only
 /// while it is live. Replacing a note is `supersede`. Returns the date
 /// written to `updated` and the note's new stamp.
 pub fn edit_note(
@@ -751,18 +1071,60 @@ pub fn edit_note_with_unlock(
     change: NoteEdit,
     unlock: Option<&crate::sig::Unlock<'_>>,
 ) -> NoteResult<(String, String)> {
+    let edited = edit_note_detailed(root, note_id, author, change, unlock)?;
+    Ok((edited.updated, edited.stamp))
+}
+
+/// `edit_note_with_unlock`, also returning any older note updated via `amends`.
+pub fn edit_note_detailed(
+    root: &Path,
+    note_id: &str,
+    author: &str,
+    change: NoteEdit,
+    unlock: Option<&crate::sig::Unlock<'_>>,
+) -> NoteResult<Edited> {
+    edit_note_with_policy(
+        root,
+        note_id,
+        author,
+        change,
+        unlock,
+        &crate::sig::VerifyPolicy::system(),
+    )
+}
+
+/// `edit_note_detailed` with an explicit `VerifyPolicy` for library callers
+/// (tests); CLI/MCP always use `VerifyPolicy::system()`.
+pub fn edit_note_with_policy(
+    root: &Path,
+    note_id: &str,
+    author: &str,
+    change: NoteEdit,
+    unlock: Option<&crate::sig::Unlock<'_>>,
+    policy: &crate::sig::VerifyPolicy<'_>,
+) -> NoteResult<Edited> {
     let author = author.trim();
     if author.is_empty() {
         return Err(NoteError::new("empty author"));
     }
-    if change.summary.is_none() && change.body.is_none() && change.tags.is_none() {
+    let amends = change.amends.filter(|target| !target.trim().is_empty());
+    if change.summary.is_none()
+        && change.body.is_none()
+        && change.tags.is_none()
+        && amends.is_none()
+    {
         return Err(NoteError::new(
-            "nothing to change: pass summary, body, or tags",
+            "nothing to change: pass summary, body, tags, or amends",
         ));
     }
     let (_, path) = store::resolve_read_path(root, note_id)?;
-    let mut note = store::load(root, note_id)?;
-    crate::sig::check_immutable_write(root, note_id, &path, note.is_immutable(), unlock)?;
+    let before_text = store::load_text(root, note_id)?;
+    let before_stamp = stamp::of_text(&before_text);
+    let mut note = meta::parse(&before_text);
+    let is_immutable = note.is_immutable();
+    if is_immutable && unlock.is_none() {
+        return Err(crate::sig::immutable_refusal(note_id));
+    }
     if note.get_str("status") == Some("superseded") {
         let next = note.get_str("superseded_by").unwrap_or("?");
         return Err(NoteError::new(format!(
@@ -778,6 +1140,15 @@ pub fn edit_note_with_unlock(
         Some(owner) if !owner.is_empty() => {}
         _ => note.set("author", MetaVal::Str(author.to_string())),
     }
+    let planned_amend = match amends {
+        None => None,
+        Some(target) => {
+            let target = target.trim().to_string();
+            let planned = crate::amend::plan_target_amend(root, &target, note_id, None)?;
+            crate::amend::add_id_field(&mut note, "amends", &target);
+            Some(planned)
+        }
+    };
     if let Some(summary) = change.summary {
         let summary = checked_summary(&summary)?;
         note.set("summary", MetaVal::Str(summary.to_string()));
@@ -799,8 +1170,35 @@ pub fn edit_note_with_unlock(
     let today = clock::today();
     note.set("updated", MetaVal::Str(today.clone()));
     let text = meta::render(&note);
+    let after_stamp = stamp::of_text(&text);
+    crate::sig::check_immutable_write_with(
+        note_id,
+        "edit",
+        &before_stamp,
+        &after_stamp,
+        is_immutable,
+        unlock,
+        policy,
+    )?;
+    let before_self = std::fs::read(&path).map_err(|err| NoteError::new(err.to_string()))?;
     meta::write_note_file(&path, &text).map_err(|err| NoteError::new(err.to_string()))?;
-    Ok((today, stamp::of_text(&text)))
+    let amended = match planned_amend {
+        None => None,
+        Some((target_id, target_path, _, target_after)) => {
+            if let Err(err) = meta::write_note_file(&target_path, &target_after) {
+                let _ = meta::write_note_bytes(&path, &before_self);
+                return Err(NoteError::new(format!(
+                    "could not amend {target_id}: {err}"
+                )));
+            }
+            Some((target_id, stamp::of_text(&target_after)))
+        }
+    };
+    Ok(Edited {
+        updated: today,
+        stamp: after_stamp,
+        amended,
+    })
 }
 
 pub fn supersede_note(root: &Path, old: &str, new: &str) -> NoteResult<(String, String)> {
@@ -825,12 +1223,29 @@ pub fn supersede_note_with_unlock(
     new: &str,
     unlock: Option<&crate::sig::Unlock<'_>>,
 ) -> NoteResult<(String, String, String)> {
+    supersede_note_with_policy(root, old, new, unlock, &crate::sig::VerifyPolicy::system())
+}
+
+/// `supersede_note_with_unlock` with an explicit `VerifyPolicy` for library
+/// callers (tests); CLI/MCP always use `VerifyPolicy::system()`.
+pub fn supersede_note_with_policy(
+    root: &Path,
+    old: &str,
+    new: &str,
+    unlock: Option<&crate::sig::Unlock<'_>>,
+    policy: &crate::sig::VerifyPolicy<'_>,
+) -> NoteResult<(String, String, String)> {
     if old == new {
         return Err(NoteError::new("a note cannot supersede itself"));
     }
     let (_, path) = store::resolve_read_path(root, old)?;
-    let mut note = store::load(root, old)?;
-    crate::sig::check_immutable_write(root, old, &path, note.is_immutable(), unlock)?;
+    let before_text = store::load_text(root, old)?;
+    let before_stamp = stamp::of_text(&before_text);
+    let mut note = meta::parse(&before_text);
+    let is_immutable = note.is_immutable();
+    if is_immutable && unlock.is_none() {
+        return Err(crate::sig::immutable_refusal(old));
+    }
     let resolved = resolve(root, new)?;
     if resolved.chain.iter().any(|id| id == old) {
         let mut shown = vec![old.to_string()];
@@ -844,8 +1259,18 @@ pub fn supersede_note_with_unlock(
     note.set("superseded_by", MetaVal::Str(new.to_string()));
     note.set("updated", MetaVal::Str(clock::today()));
     let text = meta::render(&note);
+    let after_stamp = stamp::of_text(&text);
+    crate::sig::check_immutable_write_with(
+        old,
+        "supersede",
+        &before_stamp,
+        &after_stamp,
+        is_immutable,
+        unlock,
+        policy,
+    )?;
     meta::write_note_file(&path, &text).map_err(|err| NoteError::new(err.to_string()))?;
-    Ok((old.to_string(), new.to_string(), stamp::of_text(&text)))
+    Ok((old.to_string(), new.to_string(), after_stamp))
 }
 
 /// Every lint error and warning as `id: message` lines (the CLI's full
@@ -988,6 +1413,10 @@ pub fn format_get(resolved: &Resolved, stamp_line: Option<&str>) -> String {
     }
     if let Some(line) = stamp_line {
         out.push_str(line);
+        out.push('\n');
+    }
+    if let Some(notice) = crate::amend::banner(&resolved.amended_by) {
+        out.push_str(&notice);
         out.push('\n');
     }
     out.push_str(resolved.note.body.trim_end_matches('\n'));

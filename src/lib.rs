@@ -3,6 +3,7 @@
 //! The on-disk store is still `.swarmnotes/`. Notes written by Examen and
 //! SwarmNotes load unchanged.
 
+pub mod amend;
 pub mod batch;
 pub mod cli;
 pub mod cli_help;
@@ -27,6 +28,7 @@ pub mod ready;
 pub mod search;
 pub mod section;
 pub mod sig;
+pub mod sig_os;
 pub mod sigillum_core;
 pub mod stamp;
 pub mod store;

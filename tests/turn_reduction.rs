@@ -331,11 +331,8 @@ fn a_bad_batch_item_writes_nothing() {
             "notes[1]: kind must be one of",
         ),
         (
-            format!(
-                r#"[{good},{{"id":"fresh/two","kind":"context","summary":"{}","body":"b"}}]"#,
-                "x".repeat(201)
-            ),
-            "notes[1]: summary is 201 characters",
+            format!(r#"[{good},{{"id":"fresh/two","kind":"context","summary":"","body":"b"}}]"#),
+            "notes[1]: missing summary",
         ),
         (
             format!(r#"[{good},{{"id":"Fresh","kind":"context","summary":"s","body":"b"}}]"#),

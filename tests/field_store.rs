@@ -324,8 +324,21 @@ fn a_store_used_as_a_working_folder_answers_in_a_few_kilobytes() {
         error.contains("excluded from notes") && error.contains("m6/leverage-*/"),
         "{error}"
     );
-    let (is_error, text, _) = session.call("relatum_ls", r#"{"scope":"m6/scratch-copy"}"#);
-    assert!(is_error && text.contains("excluded"), "{text}");
+    let (is_error, text, res) = session.call("relatum_ls", r#"{"scope":"m6/scratch-copy"}"#);
+    assert!(!is_error, "{text}");
+    let res = res.unwrap();
+    assert!(res
+        .get("notes")
+        .and_then(Value::as_array)
+        .unwrap()
+        .is_empty());
+    assert!(
+        res.get("why_empty")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("excluded"),
+        "{text}"
+    );
     let (is_error, text, _) = session.call(
         "relatum_new",
         r#"{"id":"m6/leverage-2/out/new","kind":"finding","summary":"s","body":"b"}"#,
@@ -537,14 +550,13 @@ fn a_log_takes_dated_sections_and_reads_from_the_end() {
         e && text.contains("body line 2 starts with `## `"),
         "{text}"
     );
-    let (e, text, _) = session.call(
+    // First append to a missing id creates the log with no setup step.
+    let created = session.ok(
         "relatum_append",
         r#"{"id":"m6/fx/none","heading":"h","body":"b"}"#,
     );
-    assert!(
-        e && text.contains("Create it first: relatum_new with id m6/fx/none, kind log"),
-        "{text}"
-    );
+    assert_eq!(created.get("created"), Some(&Value::Bool(true)));
+    assert_eq!(num(&created, "sections"), 1);
     // A fenced ## line inside an entry is text, not a section.
     session.ok(
         "relatum_append",

@@ -15,7 +15,7 @@ use std::time::SystemTime;
 pub struct SharedTier {
     /// Directory holding `_shared/*` markdown files (e.g. `<repo>/.swarmnotes/_shared`).
     pub shared_dir: PathBuf,
-    /// Parent store root holding `.relatumignore`, `.glossary`, `.budget`, `allowed_signers`.
+    /// Parent store root holding `.relatumignore`, `.glossary`, `.budget`.
     pub store_dir: PathBuf,
 }
 
@@ -106,33 +106,6 @@ pub fn config_files(root: &Path, filename: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Resolve the canonical `allowed_signers` trust anchor for `note_id` under `root`.
-///
-/// Uses `symlink_metadata` so a symlink at the trust anchor is surfaced (and
-/// rejected fail-closed by `sig::verify_detached`) rather than silently skipped.
-/// Repo-tracked `_shared/*` notes strictly use their own store's `allowed_signers`
-/// and never fall back to an external `$SWARMNOTES_DIR` scratch store.
-pub fn allowed_signers_for(root: &Path, note_id: &str) -> Option<PathBuf> {
-    let eff_root = resolve_read_path(root, note_id)
-        .map(|(eff, _)| eff)
-        .unwrap_or_else(|_| root.to_path_buf());
-    if note_id.starts_with("_shared/") {
-        let own = eff_root.join("allowed_signers");
-        return fs::symlink_metadata(&own).is_ok().then_some(own);
-    }
-    let has_external = std::env::var_os("SWARMNOTES_DIR").is_some_and(|v| !v.is_empty());
-    if has_external {
-        if let Some(tier) = shared_tier(root) {
-            let shared_signers = tier.store_dir.join("allowed_signers");
-            if fs::symlink_metadata(&shared_signers).is_ok() {
-                return Some(shared_signers);
-            }
-        }
-    }
-    let own = eff_root.join("allowed_signers");
-    fs::symlink_metadata(&own).is_ok().then_some(own)
-}
-
 pub fn find_root() -> NoteResult<PathBuf> {
     match locate()? {
         Some(root) => Ok(root),
@@ -175,7 +148,7 @@ pub fn locate() -> NoteResult<Option<PathBuf>> {
 
 /// The directory a scope names under the store.
 pub fn scope_dir(root: &Path, scope: &str) -> PathBuf {
-    py_join(root, scope.trim_matches('/'))
+    join_scope_path(root, scope.trim_matches('/'))
 }
 
 pub fn note_path(root: &Path, note_id: &str) -> NoteResult<PathBuf> {
@@ -229,7 +202,7 @@ pub fn scope_exists(root: &Path, scope: &str) -> bool {
                 .strip_prefix("_shared")
                 .unwrap_or("")
                 .trim_start_matches('/');
-            return py_join(&tier.shared_dir, sub).is_dir();
+            return join_scope_path(&tier.shared_dir, sub).is_dir();
         }
     }
     false
@@ -277,6 +250,38 @@ pub fn excluded_id(root: &Path, note_id: &str) -> Option<String> {
     Filter::load(root).why_excluded(root, &rel, false)
 }
 
+/// Why a scope's folder is not a folder of notes (`.relatumignore`, a
+/// `.not-notes` marker, a dot name), or `None` when it is.
+pub fn excluded_scope(root: &Path, scope: &str) -> Option<String> {
+    let parts: Vec<&str> = scope
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Filter::load(root).why_excluded(root, &parts, true)
+}
+
+/// The note file of `note_id` as a store walk would list it, or `None`
+/// when the id is not valid, has no file, or is excluded.
+pub fn find_note(root: &Path, note_id: &str, timed: bool) -> Option<Found> {
+    let (eff_root, path) = resolve_read_path(root, note_id).ok()?;
+    if !path.is_file() || excluded_id(&eff_root, note_id).is_some() {
+        return None;
+    }
+    let stamp = timed
+        .then(|| fs::metadata(&path).ok())
+        .flatten()
+        .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+    Some(Found {
+        id: note_id.to_string(),
+        path,
+        modified: stamp.map(|(time, _)| time),
+        len: stamp.map(|(_, len)| len),
+    })
+}
+
 pub fn iter_notes(root: &Path, scope: &str) -> NoteResult<Vec<(String, PathBuf)>> {
     Ok(walk_notes(root, scope, false)?
         .into_iter()
@@ -314,7 +319,7 @@ pub fn walk_notes(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found
     let mut merged: BTreeMap<String, Found> = BTreeMap::new();
     let mut found_any_dir = false;
 
-    if py_join(root, scope).is_dir() {
+    if join_scope_path(root, scope).is_dir() {
         found_any_dir = true;
         for item in walk_single(root, scope, timed)? {
             merged.insert(item.id.clone(), item);
@@ -325,7 +330,7 @@ pub fn walk_notes(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found
         .strip_prefix("_shared")
         .unwrap_or("")
         .trim_start_matches('/');
-    let shared_base = py_join(&tier.shared_dir, shared_sub);
+    let shared_base = join_scope_path(&tier.shared_dir, shared_sub);
     if shared_base.is_dir() {
         found_any_dir = true;
         let shared_items = walk_shared_tier(&tier, shared_sub, timed)?;
@@ -342,7 +347,7 @@ pub fn walk_notes(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found
 }
 
 fn walk_shared_tier(tier: &SharedTier, subscope: &str, timed: bool) -> NoteResult<Vec<Found>> {
-    let base = py_join(&tier.shared_dir, subscope);
+    let base = join_scope_path(&tier.shared_dir, subscope);
     let filter = Filter::load(&tier.store_dir);
     let mut rel = vec!["_shared".to_string()];
     rel.extend(
@@ -379,7 +384,7 @@ fn walk_shared_tier(tier: &SharedTier, subscope: &str, timed: bool) -> NoteResul
 }
 
 fn walk_single(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found>> {
-    let base = py_join(root, scope);
+    let base = join_scope_path(root, scope);
     if !base.is_dir() {
         return Err(NoteError::new(format!("no such scope: {scope}")));
     }
@@ -493,7 +498,7 @@ fn is_md_name(name: &std::ffi::OsStr) -> bool {
     }
 }
 
-fn py_join(root: &Path, scope: &str) -> PathBuf {
+fn join_scope_path(root: &Path, scope: &str) -> PathBuf {
     if scope.is_empty() {
         return root.to_path_buf();
     }

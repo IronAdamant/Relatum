@@ -1,5 +1,63 @@
 # Changelog
 
+## Unreleased
+
+- **Eliminate common MCP call failures (field report).**
+  - `relatum_get` now accepts `id` (single note id) in addition to `ids`, reads
+    `ids` sent as a JSON-array string (`"[\"a\", \"b\"]"`) or single id string,
+    cleans `.md` / `.swarmnotes/` / `relatum:` / quoted / backslashed id inputs
+    with a warning (preserving paths with spaces), returns found notes alongside
+    missing ones on partial matches, and appends closest-id or folder hints on
+    missing notes.
+  - `relatum_new` / `relatum new` fit over-long (>200-char) or multiline
+    summaries with a warning while keeping the full summary text as the first
+    paragraph of the body so nothing is lost; `relatum_new` and other MCP tools
+    warn on extra unknown arguments and give exact parameter-rename hints
+    (`title` -> `summary`, `content` -> `body`) when a required argument is
+    missing.
+  - `relatum_ls` returns `why_empty` beside any empty `notes` list (including
+    missing or excluded scopes) and lists a single note with a warning when a
+    scope names a note; `relatum_append` creates a missing `kind: log` note (and
+    store) on its first entry and gives an exact next-call error when targeting
+    a non-log note.
+- **Note amendments (`amends` / `amended_by`).** `relatum_new`, `relatum new
+  --amends`, `relatum_edit`, and `relatum edit --amends` accept `amends: <id>`
+  and write `amended_by: <new id>` on the older note in the same call (refusing
+  `immutable: true` targets). `relatum_get` and `relatum get` display
+  `amended by <id>: <its summary>` at the top of the older note (and return an
+  `amended_by` array in MCP output). `relatum_check` / `relatum check` flag
+  dangling amendments as errors.
+- **Hardened `immutable: true` lock and honest threat model.**
+  - Unlock signatures now cover a replay-proof `relatum-unlock-v1` payload
+    (`action`, `id`, `before` stamp, `after` stamp; default namespace
+    `relatum-unlock`), so replaying a note's `.md.sig` sidecar, swapping the
+    new body/summary/target, reusing a signature across notes or actions, or
+    replaying after a change all fail closed.
+  - Your signers file now lives at `<os-account-home>/.config/sigillum/allowed_signers`
+    (resolved from the OS account record, ignoring `HOME` and `USERPROFILE`,
+    rejecting symlinks). Per-project `allowed_signers` files are no longer read
+    and emit a warning in `check` and `ready`.
+  - Verification invokes the system `ssh-keygen` directly by absolute path with
+    a cleared environment (`SystemRoot` and `ProgramData` derived from
+    `GetSystemDirectoryW` on Windows; `\\?\` prefixes stripped). `PATH` and
+    `SIGILLUM_BIN` are ignored, and no binary override exists.
+  - `relatum ready --json` adds `signers_file`, `signers_file_state`, and
+    `verifier`.
+  - `relatum check` / `relatum_check` now fail with an error (exit 1,
+    `ok: false`) rather than a warning when an immutable note's `.sig` sidecar
+    fails verification or the signers file is missing/unusable.
+- **Lint & schema cleanup.**
+  - Removed the `< 25`-line H2 section warning (`thin section`) so short
+    sections in how-tos and rules do not warn.
+  - Unified `relatum_get` field types: `sections` is always an integer count
+    (for logs), and `#section` anchor reads return `available_sections` (array
+    of slugs).
+  - Renamed internal helper `py_join` in `src/store.rs` to `join_scope_path`.
+  - Updated recorded fixtures `tests/fixtures/mcp/tools_list_1.6.0.json` and
+    `tests/fixtures/help/relatum_new_options.txt` for `relatum_get`'s `id`
+    parameter, `amends` on `new`/`edit`, `summary` on `append`, and
+    `available_sections`.
+
 ## 1.8.0 - 2026-12-14
 
 Section 2 evolution: heading-anchored section paging, negative-trigger routing
