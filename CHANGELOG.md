@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.9.0 - 2026-12-18
 
 - **Eliminate common MCP call failures (field report).**
   - `relatum_get` now accepts `id` (single note id) in addition to `ids`, reads
