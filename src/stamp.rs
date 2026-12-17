@@ -5,7 +5,7 @@
 //! `expect` / `id@stamp` checks of `get`, and the `source` / `source_stamp`
 //! frontmatter checks.
 
-use crate::sigillum_core::{hash, Scheme, Stamp};
+use crate::velum::stamp::{hash, Scheme, Stamp};
 
 /// The tool name in a ref: `relatum:<id>`.
 pub const REF_TOOL: &str = "relatum";

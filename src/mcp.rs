@@ -885,7 +885,7 @@ fn fetched(
     requested: &str,
     resolved: &ops::Resolved,
     last: Option<usize>,
-    expected: Option<&crate::sigillum_core::Stamp>,
+    expected: Option<&crate::velum::stamp::Stamp>,
     section_hit: Option<&(String, String, Vec<String>)>,
 ) -> Value {
     let note = &resolved.note;

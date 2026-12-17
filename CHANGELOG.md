@@ -53,6 +53,10 @@
   - `relatum check` / `relatum_check` now fail with an error (exit 1,
     `ok: false`) rather than a warning when an immutable note's `.sig` sidecar
     fails verification or the signers file is missing/unusable.
+- **Shared Velum core subset embedding.** Replaced `src/sigillum_core.rs` with
+  verbatim Velum core subset files `src/velum/crypto.rs` and
+  `src/velum/stamp.rs` (checked by `velum embed-check src/velum` and pinned
+  hashes + conformance vectors in `tests/velum_copy.rs`).
 - **Lint & schema cleanup.**
   - Removed the `< 25`-line H2 section warning (`thin section`) so short
     sections in how-tos and rules do not warn.

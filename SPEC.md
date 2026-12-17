@@ -147,9 +147,10 @@ reads or writes the file and never stored in it, so the file is the only
 truth and an edit by hand changes the stamp like any other. `sha256-c1`
 (Sigillum SPEC.md, frozen) ignores a byte order mark, CR LF versus LF, and
 trailing spaces and blank lines; every other change, `updated` included,
-gives a new stamp. Relatum embeds Sigillum's core (`src/sigillum_core.rs`,
-copied unchanged from a Sigillum release and tested against its
-conformance vectors) rather than taking a dependency.
+gives a new stamp. Relatum embeds Velum's core subset (`src/velum/crypto.rs`
+and `src/velum/stamp.rs`, copied unchanged from Velum and verified by
+`velum embed-check` and the conformance vectors in `tests/velum_copy.rs`)
+rather than taking a dependency.
 
 A note's **ref** is `relatum:<id>`, the pointer other tools use for it
 (`libellus:<agent>/<id>`, `file:<path>`, ...).

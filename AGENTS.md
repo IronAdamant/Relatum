@@ -25,9 +25,9 @@ Relatum is the **shared pass-by-reference note store** of the IronAdamant suite 
 - `src/log.rs` — Append-only `kind: log` dated H2 sections (auto-creating missing logs on first append) and `--last N` tail slicing.
 - `src/lint.rs` & `src/lint_rules.rs` — Store linter (`check` / `relatum_check`) including hygiene rules, dangling amendment checks, and fail-closed immutable sidecar checks.
 - `src/sig.rs` & `src/sig_os.rs` — `immutable: true` write lock, replay-proof `relatum-unlock-v1` payload verification, OS-account signers file (`<os-account-home>/.config/sigillum/allowed_signers`, ignoring `HOME`/`USERPROFILE`), and absolute-path system `ssh-keygen` invocation with cleared env and stripped `\\?\` paths.
-- `src/sigillum_core.rs` & `src/stamp.rs` — Unedited embedded Sigillum core and `id@stamp` parsing/verification.
+- `src/velum/` (`crypto.rs`, `stamp.rs`, `mod.rs`) & `src/stamp.rs` — Unedited embedded Velum core subset (verified via `velum embed-check` and `tests/velum_copy.rs`) and `id@stamp` parsing/verification.
 - `src/watch.rs`, `src/ready.rs`, `src/clock.rs`, `src/json.rs`, `src/error.rs`, `src/prog.rs`, `src/pystr.rs` — MCP file-change watcher, `ready --json` (including `signers_file`, `signers_file_state`, `verifier`), date/`--since` parsing, zero-dep JSON, harness prefixing.
-- `tests/` — Integration and contract suites (`notes.rs`, `agents_md.rs`, `tool_groups.rs`, `help_text.rs`, `no_legacy.rs`, `sigillum_copy.rs`, `section2_routing_lint.rs`, `section2_lock_cli.rs`, `round6.rs`, `mcp_agent.rs`, `mcp_command.rs`, `concurrent_writes.rs`, `field_store.rs`, `large_store.rs`, `ls_options.rs`, `stamps.rs`).
+- `tests/` — Integration and contract suites (`notes.rs`, `agents_md.rs`, `tool_groups.rs`, `help_text.rs`, `no_legacy.rs`, `velum_copy.rs`, `section2_routing_lint.rs`, `section2_lock_cli.rs`, `round6.rs`, `mcp_agent.rs`, `mcp_command.rs`, `concurrent_writes.rs`, `field_store.rs`, `large_store.rs`, `ls_options.rs`, `stamps.rs`).
 - `bench/bench.rs` & `bench/recorded.txt` — Performance & peak-RSS regression gate.
 
 ## Hard Invariants
@@ -35,7 +35,7 @@ Relatum is the **shared pass-by-reference note store** of the IronAdamant suite 
 1. **Zero third-party crates:** `[dependencies]` and `[dev-dependencies]` in `Cargo.toml` must remain empty; `Cargo.lock` must hold strictly `1` package (`relatum`). Enforced by `tests/notes.rs`.
 2. **Rust-only repository (no legacy Python):** Zero `.py` files and zero legacy Python references across `src/`, `tests/`, `examples/`, `bench/`, `npm/`, `skills/`, `templates/`, `.github/`, and root `*.md` (excluding `CHANGELOG.md`). Enforced by `tests/no_legacy.rs`.
 3. **No TODO/stub markers in `src/`:** `tests/notes.rs` fails if `src/` contains `todo!`, `unimplemented!`, or `TODO` outside comments.
-4. **Frozen `src/sigillum_core.rs`:** Must remain byte-identical to a released stamp in `tests/sigillum/core-stamps.txt` (`0.2.0` / `0.4.0`: `sha256-c1:6272dfaa3e99e86ff26100b0ac080a03f8abf335b7dd28f4f4af8704434f641e`) and pass all vectors in `tests/sigillum/vectors.json` (`tests/sigillum_copy.rs`).
+4. **Frozen Velum subset (`src/velum/crypto.rs`, `src/velum/stamp.rs`):** Must remain verbatim copies of Velum's core subset (verified by `velum embed-check src/velum` and pinned SHA-256 hashes + conformance vectors in `tests/velum_copy.rs`).
 5. **Read-side non-creation:** Read operations (`ls`, `get`, `search`, `check`, `ready`, `shared_tier`, MCP read calls) must NEVER create `.swarmnotes/` or any files/directories on an untouched repository. Only `init`, the first `new`, and the first `append` create a store.
 6. **Immutable lock (`immutable: true`):**
    - Autonomous edits/supersedes/amends/appends (all MCP calls and CLI calls without `--sig`) MUST fail closed with `immutable_refusal`.

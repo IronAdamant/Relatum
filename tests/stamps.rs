@@ -3,7 +3,7 @@
 //! the `source` / `source_stamp` keys a Libellus promote writes.
 
 use relatum::json::{self, Value};
-use relatum::sigillum_core::{hash, Scheme};
+use relatum::velum::stamp::{hash, Scheme};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

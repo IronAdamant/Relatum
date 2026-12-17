@@ -29,9 +29,9 @@ pub mod search;
 pub mod section;
 pub mod sig;
 pub mod sig_os;
-pub mod sigillum_core;
 pub mod stamp;
 pub mod store;
+pub mod velum;
 pub mod watch;
 
 pub use error::NoteError;

@@ -5,7 +5,7 @@
 //!   Jaccard overlap, `>400`-char mega-line, `max_fixed_rule_bytes`, `.glossary`
 
 use relatum::json::{self, Value};
-use relatum::sigillum_core::{hash, Scheme};
+use relatum::velum::stamp::{hash, Scheme};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

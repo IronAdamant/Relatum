@@ -12,7 +12,7 @@
 
 use crate::error::{NoteError, NoteResult};
 use crate::sig_os;
-use crate::sigillum_core::{canonicalise, hash, Scheme};
+use crate::velum::stamp::{canonicalise, hash, Scheme};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};

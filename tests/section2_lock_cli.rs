@@ -5,7 +5,7 @@
 //! - CLI `relatum edit` and `relatum search` parity
 
 use relatum::json::{self, Value};
-use relatum::sigillum_core::{canonicalise, Scheme};
+use relatum::velum::stamp::{canonicalise, Scheme};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

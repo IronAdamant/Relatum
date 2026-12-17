@@ -479,9 +479,9 @@ fn item3_ready_and_check_report_signers_verifier_and_tamper_errors() {
     fs::write(&scratch_signers, format!("owner {pub_key}\n")).unwrap();
 
     // Sign canonical note bytes for sidecar.
-    let canon = relatum::sigillum_core::canonicalise(
+    let canon = relatum::velum::stamp::canonicalise(
         &fs::read(&kernel_path).unwrap(),
-        relatum::sigillum_core::Scheme::C1,
+        relatum::velum::stamp::Scheme::C1,
     )
     .unwrap();
     let payload_path = key_dir.join("note_c1");

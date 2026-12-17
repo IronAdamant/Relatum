@@ -127,7 +127,7 @@ fn unstamped(value: &Value) -> Value {
 /// The `sha256-c1` stamp of a note file's bytes on disk.
 fn disk_stamp(dir: &Path, id: &str) -> String {
     let bytes = fs::read(dir.join(".swarmnotes").join(format!("{id}.md"))).unwrap();
-    relatum::sigillum_core::hash(&bytes, relatum::sigillum_core::Scheme::C1)
+    relatum::velum::stamp::hash(&bytes, relatum::velum::stamp::Scheme::C1)
         .unwrap()
         .to_string()
 }
