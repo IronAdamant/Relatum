@@ -1,7 +1,7 @@
-//! Relatum v1.8.0 (Section 2.6.2 + Bonus #13 durability split, immutable lock, CLI parity):
+//! Relatum durability split, immutable lock, and CLI parity tests:
 //! - Two-tier durability split (`_shared/` + `$SWARMNOTES_DIR` / `SWARMNOTES_SHARED_DIR`)
-//! - `#153` read-side non-creation on untouched empty repos
-//! - `immutable: true` lock + Contract 2 detached signature unlock (`ssh-keygen` & `sigillum`)
+//! - Read-side non-creation on untouched empty repos
+//! - `immutable: true` lock + replay-proof detached OpenSSH unlock
 //! - CLI `relatum edit` and `relatum search` parity
 
 use relatum::json::{self, Value};

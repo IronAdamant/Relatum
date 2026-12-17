@@ -80,17 +80,7 @@ fn dispatch(
             let added = ops::add_notes(&root, notes, true)
                 .map_err(|error| NoteError::new(format!("{error} (nothing was written)")))?;
             for item in added {
-                for warn in &item.warnings {
-                    err.push_str(&format!("{prog_name}: warning: {}: {warn}\n", item.id));
-                }
-                out.push_str(&item.id);
-                out.push('\n');
-                if let Some(old) = item.superseded {
-                    out.push_str(&format!("{old} -> {}\n", item.id));
-                }
-                if let Some(target) = item.amended {
-                    out.push_str(&format!("{} amends {target}\n", item.id));
-                }
+                emit_added(item, true, out, err, prog_name);
             }
             Ok(0)
         }
@@ -122,16 +112,7 @@ fn dispatch(
                 amends: amends.filter(|old| !old.is_empty()),
             };
             for added in ops::add_notes(&root, vec![item], false)? {
-                for warn in &added.warnings {
-                    err.push_str(&format!("{prog_name}: warning: {warn}\n"));
-                }
-                out.push_str(&format!("{}\n", added.id));
-                if let Some(old) = added.superseded {
-                    out.push_str(&format!("{old} -> {}\n", added.id));
-                }
-                if let Some(target) = added.amended {
-                    out.push_str(&format!("{} amends {target}\n", added.id));
-                }
+                emit_added(added, false, out, err, prog_name);
             }
             Ok(0)
         }
@@ -339,15 +320,11 @@ fn dispatch(
                 None => None,
             };
             let tags = tags.map(|csv| {
-                if csv.trim().is_empty() {
-                    Vec::new()
-                } else {
-                    csv.split(',')
-                        .map(str::trim)
-                        .filter(|part| !part.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                }
+                csv.split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect()
             });
             let unlock = parse_unlock(sig, signers, namespace)?;
             let unlock_ref = unlock.as_ref().map(OwnedUnlock::as_ref);
@@ -394,28 +371,9 @@ fn dispatch(
         Command::Ready { json } => {
             let report = crate::ready::report();
             if json {
-                out.push_str(&crate::json::write_compact(&report));
-                out.push('\n');
+                out.push_str(&format!("{}\n", crate::json::write_compact(&report)));
             } else {
-                let text = |key: &str| {
-                    report
-                        .get(key)
-                        .and_then(crate::json::Value::as_str)
-                        .unwrap_or("")
-                        .to_string()
-                };
-                out.push_str(&format!("{}\n", text("summary")));
-                let fix = text("fix");
-                if !fix.is_empty() {
-                    out.push_str(&format!("fix: {fix}\n"));
-                }
-                if let Some(crate::json::Value::Array(warnings)) = report.get("warnings") {
-                    for warn in warnings {
-                        if let Some(line) = warn.as_str() {
-                            out.push_str(&format!("warning: {line}\n"));
-                        }
-                    }
-                }
+                out.push_str(&crate::ready::format_text(&report));
             }
             Ok(0)
         }
@@ -484,25 +442,51 @@ fn parse_unlock(
     }
 }
 
+fn emit_added(
+    item: ops::Added,
+    with_id_prefix: bool,
+    out: &mut String,
+    err: &mut String,
+    prog_name: &str,
+) {
+    for warn in &item.warnings {
+        if with_id_prefix {
+            err.push_str(&format!("{prog_name}: warning: {}: {warn}\n", item.id));
+        } else {
+            err.push_str(&format!("{prog_name}: warning: {warn}\n"));
+        }
+    }
+    out.push_str(&format!("{}\n", item.id));
+    if let Some(old) = item.superseded {
+        out.push_str(&format!("{old} -> {}\n", item.id));
+    }
+    if let Some(target) = item.amended {
+        out.push_str(&format!("{} amends {target}\n", item.id));
+    }
+}
+
 pub fn main_from_env(args: &[String], prog_name: &str) -> i32 {
     let stdin_is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let mut stdin = String::new();
     let needs_stdin = match cli_parse::parse(args) {
-        Parsed::Run(Command::New {
-            batch: Some(file), ..
-        }) => file == "-",
-        Parsed::Run(Command::New { body: None, .. }) => true,
-        Parsed::Run(Command::Append { body: None, .. }) => true,
-        Parsed::Run(Command::Edit {
-            summary: None,
-            body: None,
-            tags: None,
-            amends: None,
-            ..
-        }) => true,
-        Parsed::Run(Command::Edit {
-            body: Some(val), ..
-        }) => val == "-",
+        Parsed::Run(
+            Command::New {
+                body: None,
+                batch: None,
+                ..
+            }
+            | Command::Append { body: None, .. }
+            | Command::Edit {
+                summary: None,
+                body: None,
+                tags: None,
+                amends: None,
+                ..
+            },
+        ) => true,
+        Parsed::Run(Command::New { batch: Some(f), .. } | Command::Edit { body: Some(f), .. }) => {
+            f == "-"
+        }
         _ => false,
     };
     if needs_stdin && !stdin_is_tty {
@@ -511,9 +495,12 @@ pub fn main_from_env(args: &[String], prog_name: &str) -> i32 {
     let (code, out, err) = run(args, prog_name, &stdin, !needs_stdin || stdin_is_tty);
     let nl = if cfg!(windows) { "\r\n" } else { "\n" };
     use std::io::Write;
-    let _ = std::io::stdout().write_all(out.replace('\n', nl).as_bytes());
-    let _ = std::io::stderr().write_all(err.replace('\n', nl).as_bytes());
-    let _ = std::io::stdout().flush();
-    let _ = std::io::stderr().flush();
+    let (mut so, mut se) = (std::io::stdout(), std::io::stderr());
+    let _ = so
+        .write_all(out.replace('\n', nl).as_bytes())
+        .and_then(|_| so.flush());
+    let _ = se
+        .write_all(err.replace('\n', nl).as_bytes())
+        .and_then(|_| se.flush());
     code
 }

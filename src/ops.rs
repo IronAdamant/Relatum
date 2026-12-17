@@ -158,9 +158,26 @@ pub enum TagsIn {
     List(Vec<String>),
 }
 
+/// Validate a scalar author value: single line, non-empty, not `[...]` list syntax.
+pub fn checked_author(author: &str) -> NoteResult<&str> {
+    if author.contains(['\n', '\r']) {
+        return Err(NoteError::new("author must be one line"));
+    }
+    let author = author.trim();
+    if author.is_empty() {
+        return Err(NoteError::new("empty author"));
+    }
+    if author.starts_with('[') && author.ends_with(']') {
+        return Err(NoteError::new(
+            "author cannot be wrapped in [...] (brackets denote an inline frontmatter list)",
+        ));
+    }
+    Ok(author)
+}
+
 /// The summary `new` and `edit` write: trimmed, one line, at most
-/// `SUMMARY_MAX` characters. The error gives the length and the limit so
-/// one retry is enough.
+/// `SUMMARY_MAX` characters, not `[...]` list syntax. The error gives the
+/// length and the limit so one retry is enough.
 pub fn checked_summary(summary: &str) -> NoteResult<&str> {
     let summary = summary.trim();
     if summary.is_empty() {
@@ -169,6 +186,11 @@ pub fn checked_summary(summary: &str) -> NoteResult<&str> {
     if summary.contains(['\n', '\r']) {
         return Err(NoteError::new(
             "summary must be one line; put the detail in the body",
+        ));
+    }
+    if summary.starts_with('[') && summary.ends_with(']') {
+        return Err(NoteError::new(
+            "summary cannot be wrapped in [...] (brackets denote an inline frontmatter list)",
         ));
     }
     let len = summary.chars().count();
@@ -204,6 +226,11 @@ pub fn fit_summary(summary: &str) -> NoteResult<Fitted> {
         .find(|line| !line.is_empty())
         .unwrap_or(whole);
     let len = first.chars().count();
+    if first.starts_with('[') && first.ends_with(']') {
+        return Err(NoteError::new(
+            "summary cannot be wrapped in [...] (brackets denote an inline frontmatter list)",
+        ));
+    }
     if lines == 1 && len <= SUMMARY_MAX {
         return Ok(Fitted {
             summary: first.to_string(),
@@ -300,13 +327,8 @@ fn prepare_note(
         ("summary".into(), MetaVal::Str(summary.to_string())),
     ];
     if let Some(author) = author {
-        if author.contains(['\n', '\r']) {
-            return Err(NoteError::new("author must be one line"));
-        }
-        if author.trim().is_empty() {
-            return Err(NoteError::new("empty author"));
-        }
-        fields.push(("author".into(), MetaVal::Str(author.trim().to_string())));
+        let author = checked_author(author)?;
+        fields.push(("author".into(), MetaVal::Str(author.to_string())));
     }
     fields.push(("updated".into(), MetaVal::Str(clock::today())));
     let parsed = parse_tags(tags)?;
@@ -1123,13 +1145,7 @@ pub fn edit_note_with_policy(
     unlock: Option<&crate::sig::Unlock<'_>>,
     policy: &crate::sig::VerifyPolicy<'_>,
 ) -> NoteResult<Edited> {
-    if author.contains(['\n', '\r']) {
-        return Err(NoteError::new("author must be one line"));
-    }
-    let author = author.trim();
-    if author.is_empty() {
-        return Err(NoteError::new("empty author"));
-    }
+    let author = checked_author(author)?;
     let amends = change.amends.filter(|target| !target.trim().is_empty());
     if change.summary.is_none()
         && change.body.is_none()

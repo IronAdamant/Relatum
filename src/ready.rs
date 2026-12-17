@@ -156,3 +156,19 @@ fn answer(
     }
     json::obj(pairs)
 }
+
+/// Format a `ready` JSON report as plain CLI text.
+pub fn format_text(report: &Value) -> String {
+    let mut out = String::new();
+    let text = |k: &str| report.get(k).and_then(Value::as_str).unwrap_or("");
+    out.push_str(&format!("{}\n", text("summary")));
+    if !text("fix").is_empty() {
+        out.push_str(&format!("fix: {}\n", text("fix")));
+    }
+    if let Some(Value::Array(ws)) = report.get("warnings") {
+        for line in ws.iter().filter_map(Value::as_str) {
+            out.push_str(&format!("warning: {line}\n"));
+        }
+    }
+    out
+}

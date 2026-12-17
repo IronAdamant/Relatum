@@ -105,33 +105,79 @@ pub fn signers_file_state(path: Option<&Path>) -> String {
 /// parent/grandparent for custom test paths) is a symlink or Windows NTFS
 /// junction/reparse point.
 pub fn symlink_parent_reason(signers_path: &Path) -> Option<&'static str> {
-    let stop_at = os_account_home().filter(|home| signers_path.starts_with(home));
+    let stop_at = os_account_home().filter(|home| lexical_starts_with(signers_path, home));
     symlink_ancestor_reason_until(signers_path, stop_at.as_deref())
 }
 
-/// Walk ancestor directories of `path` strictly below `stop_at` (or up to two
-/// directory levels when `stop_at` is `None`, avoiding OS temp-dir symlinks
-/// like `/var` on macOS) and reject any symlink or Windows reparse point.
+/// Walk ancestor directories of `path` strictly below `stop_at` (using pure
+/// lexical path comparison — NEVER `fs::canonicalize` before checking
+/// symlinks/reparse points, so a symlink or junction targeting `stop_at` is
+/// always inspected and rejected).
 pub fn symlink_ancestor_reason_until(path: &Path, stop_at: Option<&Path>) -> Option<&'static str> {
+    check_ancestors_with(path, stop_at, |dir| {
+        fs::symlink_metadata(dir).is_ok_and(|meta| is_symlink_or_reparse(&meta))
+    })
+}
+
+/// Pure ancestor walker parameterized by `is_unsafe_dir` so stop-boundary
+/// ordering and ancestor coverage are directly unit-testable without OS
+/// symlink privileges.
+pub fn check_ancestors_with<F>(
+    path: &Path,
+    stop_at: Option<&Path>,
+    mut is_unsafe_dir: F,
+) -> Option<&'static str>
+where
+    F: FnMut(&Path) -> bool,
+{
     let mut cursor = path.parent();
     let mut depth = 0usize;
     while let Some(dir) = cursor {
         if let Some(stop) = stop_at {
-            if same_file_path(dir, stop) || !dir.starts_with(stop) {
+            if lexical_same_path(dir, stop) || !lexical_starts_with(dir, stop) {
                 break;
             }
         } else if depth >= 2 || dir.parent().is_none() {
             break;
         }
-        if let Ok(meta) = fs::symlink_metadata(dir) {
-            if is_symlink_or_reparse(&meta) {
-                return Some("ancestor directory is a symlink or junction");
-            }
+        if is_unsafe_dir(dir) {
+            return Some("ancestor directory is a symlink or junction");
         }
         depth += 1;
         cursor = dir.parent();
     }
     None
+}
+
+fn lexical_components(path: &Path) -> Vec<String> {
+    let plain = plain_path(path);
+    plain
+        .components()
+        .filter_map(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            if s.is_empty() || s == "." {
+                return None;
+            }
+            #[cfg(windows)]
+            {
+                Some(s.to_ascii_lowercase())
+            }
+            #[cfg(not(windows))]
+            {
+                Some(s.into_owned())
+            }
+        })
+        .collect()
+}
+
+fn lexical_same_path(a: &Path, b: &Path) -> bool {
+    lexical_components(a) == lexical_components(b)
+}
+
+fn lexical_starts_with(path: &Path, base: &Path) -> bool {
+    let p = lexical_components(path);
+    let b = lexical_components(base);
+    !b.is_empty() && p.len() >= b.len() && p[..b.len()] == b[..]
 }
 
 /// Trusted system `ssh-keygen` binary by absolute path. Never reads `PATH` or

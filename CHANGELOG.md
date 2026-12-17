@@ -30,20 +30,23 @@
 - **Hardened `immutable: true` lock and honest threat model.**
   - Unlock signatures now cover a replay-proof `relatum-unlock-v1` payload
     (`action`, `id`, `before` stamp, `after` stamp; default namespace
-    `relatum-unlock`), and each consumed signature's normalized digest is
-    recorded in `<store>/.unlock-used`, so replaying a note's `.md.sig`
-    sidecar, swapping the new body/summary/target, reusing a signature across
-    notes or actions, or replaying after a revert (`V1 -> V2 -> V1`) all fail
-    closed.
+    `relatum-unlock`), require a single clean `BEGIN/END SSH SIGNATURE` armor
+    block with no trailing text or extra blocks, and record the SHA-256 digest
+    of the canonical base64 body under `<store>/.unlock-used.lock` in
+    `<store>/.unlock-used`, so replaying a note's `.md.sig` sidecar, padding
+    the `.sig` file with comments/garbage, swapping the new body/summary/target,
+    reusing a signature across notes or actions, or replaying after a revert
+    (`V1 -> V2 -> V1`) all fail closed.
   - Your signers file now lives at `<os-account-home>/.config/sigillum/allowed_signers`
     (resolved from the OS account record, ignoring `HOME` and `USERPROFILE`,
-    rejecting symlinks and Windows NTFS junctions/reparse points on the file
-    and its ancestor directories up to `<os-account-home>`). Per-project
-    `allowed_signers` files are no longer read and emit a warning in `check`
-    and `ready`.
+    lexically checking every ancestor directory up to `<os-account-home>` for
+    symlinks and Windows NTFS junctions/reparse points before stopping).
+    Per-project `allowed_signers` files are no longer read and emit a warning
+    in `check` and `ready`.
   - Frontmatter injection guard: normalized bare `\r` in `fit_summary` (for
-    `new` and `append`) and rejected `\r`/`\n` in `author` (`new` and `edit`)
-    so single-line frontmatter fields cannot inject keys or corrupt headers.
+    `new` and `append`), rejected `\r`/`\n` in `author` (`new` and `edit`),
+    and rejected bracket-wrapped `[...]` values in scalar `summary` and
+    `author` fields so frontmatter parsers cannot reinterpret them as lists.
   - Verification invokes the system `ssh-keygen` directly by absolute path with
     a cleared environment (`SystemRoot` and `ProgramData` derived from
     `GetSystemDirectoryW` on Windows; `\\?\` prefixes stripped). `PATH` and

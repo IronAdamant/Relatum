@@ -502,10 +502,12 @@ up to `<os-account-home>` are rejected; `HOME` and `USERPROFILE` ignored) and
 invokes the system `ssh-keygen` by absolute path with a cleared environment
 (`SystemRoot` and `ProgramData` derived from `GetSystemDirectoryW` on Windows;
 plain non-`\\?\` paths). `PATH`, `SIGILLUM_BIN`, and per-project
-`allowed_signers` files are never read. After each verified unlock write, the
-signature's whitespace-normalized SHA-256 digest is recorded in
-`<store>/.unlock-used`, rejecting replay even after reverting a note to an
-earlier stamp (`V1 -> V2 -> V1`). `relatum check` fails (exit 1) when an
+`allowed_signers` files are never read. Unlock signature files must contain a
+single clean `-----BEGIN SSH SIGNATURE-----` / `-----END SSH SIGNATURE-----`
+armor block with no trailing text or extra blocks. After each verified unlock
+write, the SHA-256 digest of its canonical base64 body is recorded under a
+`<store>/.unlock-used.lock` lock in `<store>/.unlock-used`, rejecting replay
+even after reverting a note to an earlier stamp (`V1 -> V2 -> V1`). `relatum check` fails (exit 1) when an
 immutable note's `.sig` sidecar fails verification or the signers file is
 missing/unusable.
 

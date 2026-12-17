@@ -1064,3 +1064,271 @@ fn p1_revert_unlock_replay_and_ancestor_junction_rejected() {
     let _ = fs::remove_dir_all(dir);
     let _ = fs::remove_dir_all(key_dir);
 }
+
+#[test]
+fn p2_sig_trailing_garbage_and_concurrent_ledger_hold() {
+    let dir = scratch("p2-sig-armor");
+    let store = dir.join(".swarmnotes");
+    fs::create_dir_all(store.join("_shared")).unwrap();
+    let kernel_path = store.join("_shared/kernel.md");
+    let v1_body = "Version 1 policy.";
+    let v2_body = "Version 2 policy.";
+    fs::write(
+        &kernel_path,
+        format!(
+            "---\nkind: constraint\nsummary: Kernel\nauthor: owner\nupdated: {}\nimmutable: true\n---\n\n{v1_body}\n",
+            relatum::clock::today()
+        ),
+    )
+    .unwrap();
+
+    let verifier = relatum::sig_os::system_verifier().expect("system ssh-keygen");
+    let key_dir = scratch("p2-sig-keys");
+    let key_path = key_dir.join("owner_ed25519");
+    let kg = Command::new(&verifier)
+        .env_clear()
+        .envs(relatum::sig_os::verifier_env())
+        .args(["-t", "ed25519", "-N", "", "-f"])
+        .arg(relatum::sig_os::plain_path(&key_path))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(kg.status.success());
+    let pub_key = fs::read_to_string(key_dir.join("owner_ed25519.pub"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let signers = key_dir.join("allowed_signers");
+    fs::write(&signers, format!("owner {pub_key}\n")).unwrap();
+    let policy = relatum::sig::VerifyPolicy {
+        signers: Some(&signers),
+        verifier: Some(&verifier),
+    };
+
+    let sign_unlock = |name: &str, before: &str, after: &str| -> PathBuf {
+        let p = key_dir.join(name);
+        let payload = relatum::sig::unlock_payload("edit", "_shared/kernel", before, after);
+        fs::write(&p, payload.as_bytes()).unwrap();
+        let out = Command::new(&verifier)
+            .env_clear()
+            .envs(relatum::sig_os::verifier_env())
+            .args(["-Y", "sign", "-f"])
+            .arg(relatum::sig_os::plain_path(&key_path))
+            .args(["-n", relatum::sig::UNLOCK_NAMESPACE])
+            .arg(relatum::sig_os::plain_path(&p))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        key_dir.join(format!("{name}.sig"))
+    };
+
+    let t1 = relatum::store::load_text(&store, "_shared/kernel").unwrap();
+    let s1_before = relatum::stamp::of_text(&t1);
+    let mut n2 = relatum::meta::parse(&t1);
+    n2.body = v2_body.to_string();
+    let s1_after = relatum::stamp::of_text(&relatum::meta::render(&n2));
+
+    let sig1 = sign_unlock("s1", &s1_before, &s1_after);
+    relatum::ops::edit_note_with_policy(
+        &store,
+        "_shared/kernel",
+        "owner",
+        relatum::ops::NoteEdit {
+            body: Some(v2_body.into()),
+            ..Default::default()
+        },
+        Some(&relatum::sig::Unlock {
+            sig: &sig1,
+            signers: None,
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect("V1->V2 succeeds");
+
+    let sig2 = sign_unlock("s2", &s1_after, &s1_before);
+    relatum::ops::edit_note_with_policy(
+        &store,
+        "_shared/kernel",
+        "owner",
+        relatum::ops::NoteEdit {
+            body: Some(v1_body.into()),
+            ..Default::default()
+        },
+        Some(&relatum::sig::Unlock {
+            sig: &sig2,
+            signers: None,
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect("V2->V1 revert succeeds");
+
+    let raw_s1 = fs::read_to_string(&sig1).unwrap();
+    let raw_s2 = fs::read_to_string(&sig2).unwrap();
+    let attacks: &[(&str, Vec<u8>)] = &[
+        (
+            "trailing_comment",
+            format!("{raw_s1}# replay bypass\n").into_bytes(),
+        ),
+        ("trailing_nul", {
+            let mut b = raw_s1.as_bytes().to_vec();
+            b.push(0);
+            b
+        }),
+        ("trailing_nbsp", format!("{raw_s1}\u{00a0}\n").into_bytes()),
+        (
+            "leading_garbage",
+            format!("# prefix\n{raw_s1}").into_bytes(),
+        ),
+        ("double_armor", format!("{raw_s1}\n{raw_s2}").into_bytes()),
+    ];
+    for (label, bytes) in attacks {
+        let p = key_dir.join(format!("attack_{label}.sig"));
+        fs::write(&p, bytes).unwrap();
+        let err = relatum::ops::edit_note_with_policy(
+            &store,
+            "_shared/kernel",
+            "owner",
+            relatum::ops::NoteEdit {
+                body: Some(v2_body.into()),
+                ..Default::default()
+            },
+            Some(&relatum::sig::Unlock {
+                sig: &p,
+                signers: None,
+                namespace: relatum::sig::UNLOCK_NAMESPACE,
+            }),
+            &policy,
+        )
+        .expect_err(&format!("attack {label} must fail closed"));
+        assert!(
+            err.message.contains("signature verification failed"),
+            "{label}: {}",
+            err.message
+        );
+    }
+    assert!(fs::read_to_string(&kernel_path).unwrap().contains(v1_body));
+
+    // Concurrent ledger writes must not lose any consumed digest.
+    let ledger_store = scratch("p2-ledger-race");
+    let handles: Vec<_> = (0..8)
+        .map(|i| {
+            let root = ledger_store.clone();
+            std::thread::spawn(move || {
+                let v = relatum::sig::VerifiedSig {
+                    principal: "owner".into(),
+                    backend: "ssh-keygen",
+                    sig_fingerprint: format!("sha256:digest-{i:02}"),
+                };
+                relatum::sig::record_consumed_unlock(&root, Some(&v)).unwrap();
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let ledger = fs::read_to_string(ledger_store.join(relatum::sig::UNLOCK_LEDGER_FILE)).unwrap();
+    for i in 0..8 {
+        assert!(
+            ledger.contains(&format!("sha256:digest-{i:02}")),
+            "missing digest {i}: {ledger}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(ledger_store);
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(key_dir);
+}
+
+#[test]
+fn p2_ancestor_walker_checks_reparse_before_stop_without_os_privileges() {
+    #[cfg(windows)]
+    let home = PathBuf::from(r"C:\Users\alice");
+    #[cfg(not(windows))]
+    let home = PathBuf::from("/home/alice");
+
+    let cfg = home.join(".config");
+    let sig_dir = cfg.join("sigillum");
+    let signers = sig_dir.join("allowed_signers");
+
+    // 1. Clean ancestors: visits `.config/sigillum` and `.config`, stops at `home` (never checks `home`).
+    let mut visited = Vec::new();
+    let clean = relatum::sig_os::check_ancestors_with(&signers, Some(&home), |dir| {
+        visited.push(dir.to_path_buf());
+        false
+    });
+    assert_eq!(clean, None);
+    assert_eq!(visited, vec![sig_dir.clone(), cfg.clone()]);
+
+    // 2. Parent `.config/sigillum` flagged unsafe -> rejected.
+    let parent_bad =
+        relatum::sig_os::check_ancestors_with(&signers, Some(&home), |dir| dir == sig_dir);
+    assert!(parent_bad.is_some());
+
+    // 3. Grandparent `.config` flagged unsafe (simulating junction targeting `home`!) -> rejected
+    //    purely lexically without canonicalizing `dir` into `home`.
+    let grand_bad = relatum::sig_os::check_ancestors_with(&signers, Some(&home), |dir| dir == cfg);
+    assert!(grand_bad.is_some());
+}
+
+#[test]
+fn p2_bracket_wrapped_summary_and_author_rejected() {
+    let dir = scratch("p2-brackets");
+    let res = mcp_calls(
+        &dir,
+        &[],
+        &[
+            (
+                "relatum_new",
+                r#"{"id":"b/bad-sum","kind":"decision","summary":"[looks like list]","body":"Body.","author":"lead"}"#,
+            ),
+            (
+                "relatum_new",
+                r#"{"id":"b/bad-auth","kind":"decision","summary":"Good summary","body":"Body.","author":"[list-author]"}"#,
+            ),
+            (
+                "relatum_new",
+                r#"{"id":"b/good","kind":"decision","summary":"Fix [foo] bracket inside text","body":"Body.","author":"lead"}"#,
+            ),
+            (
+                "relatum_edit",
+                r#"{"id":"b/good","author":"lead","summary":"[bad edit]"}"#,
+            ),
+            (
+                "relatum_edit",
+                r#"{"id":"b/good","author":"[bad author]","body":"Edit."}"#,
+            ),
+            (
+                "relatum_append",
+                r#"{"id":"b/bad-log","heading":"Start","body":"Entry.","summary":"[bad log]"}"#,
+            ),
+            ("relatum_check", r#"{"full":true}"#),
+        ],
+    );
+
+    for (i, label) in [
+        (0, "new summary"),
+        (1, "new author"),
+        (3, "edit summary"),
+        (4, "edit author"),
+        (5, "append summary"),
+    ] {
+        assert_eq!(res[i].get("isError"), Some(&Value::Bool(true)), "{label}");
+        assert!(
+            result_text(&res[i]).contains("cannot be wrapped in [...]"),
+            "{label}: {}",
+            result_text(&res[i])
+        );
+    }
+    result_ok(&res[2]);
+    let chk = result_ok(&res[6]);
+    assert_eq!(
+        chk.get("ok"),
+        Some(&Value::Bool(true)),
+        "{}",
+        json::write_compact(&chk)
+    );
+    let _ = fs::remove_dir_all(dir);
+}

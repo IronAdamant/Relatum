@@ -11,20 +11,20 @@
 //! (default namespace `relatum-unlock`).
 
 use crate::error::{NoteError, NoteResult};
+use crate::sig_ledger::{sig_fingerprint, unlock_already_used};
 use crate::sig_os;
-use crate::velum::stamp::{canonicalise, hash, Scheme};
+use crate::velum::stamp::{canonicalise, Scheme};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub use crate::sig_ledger::{record_consumed_unlock, UNLOCK_LEDGER_FILE};
+
 /// Signing namespace for detached `<note>.md.sig` sidecar verification.
 pub const DEFAULT_NAMESPACE: &str = "sigillum";
 /// Signing namespace for replay-proof immutable unlock signatures.
 pub const UNLOCK_NAMESPACE: &str = "relatum-unlock";
-/// Dotfile in the store root recording consumed unlock signature digests so
-/// reverting a note (`V1 -> V2 -> V1`) cannot replay an earlier unlock.
-pub const UNLOCK_LEDGER_FILE: &str = ".unlock-used";
 
 /// CLI unlock material passed via `--sig`, optional `--signers`, and optional `--namespace`.
 #[derive(Debug, Clone)]
@@ -160,73 +160,6 @@ pub fn check_immutable_write_with(
     })?;
     verified.sig_fingerprint = fingerprint;
     Ok(Some(verified))
-}
-
-/// Record a verified unlock signature fingerprint in `<root>/.unlock-used`
-/// right after the mutation succeeds so reverting a note cannot replay it.
-pub fn record_consumed_unlock(root: &Path, verified: Option<&VerifiedSig>) -> NoteResult<()> {
-    let Some(verified) = verified else {
-        return Ok(());
-    };
-    if verified.sig_fingerprint.is_empty() {
-        return Ok(());
-    }
-    let ledger = root.join(UNLOCK_LEDGER_FILE);
-    let mut existing = read_ledger(&ledger)?;
-    if !existing
-        .lines()
-        .any(|line| line.trim() == verified.sig_fingerprint)
-    {
-        if !existing.is_empty() && !existing.ends_with('\n') {
-            existing.push('\n');
-        }
-        existing.push_str(&verified.sig_fingerprint);
-        existing.push('\n');
-        crate::meta::write_note_file(&ledger, &existing)
-            .map_err(|err| NoteError::new(format!("write unlock ledger: {err}")))?;
-    }
-    Ok(())
-}
-
-fn sig_fingerprint(sig_path: &Path) -> NoteResult<String> {
-    let raw = fs::read(sig_path)
-        .map_err(|err| NoteError::new(format!("read {}: {err}", sig_path.display())))?;
-    // Strip ASCII whitespace so altering line endings or trailing spaces in
-    // the PEM armor cannot mint a different digest for the same signature.
-    let compact: Vec<u8> = raw
-        .into_iter()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    let stamp = hash(&compact, Scheme::Raw)
-        .map_err(|err| NoteError::new(format!("hash signature: {err}")))?;
-    Ok(stamp.to_string())
-}
-
-fn unlock_already_used(root: &Path, fingerprint: &str) -> NoteResult<bool> {
-    let ledger = root.join(UNLOCK_LEDGER_FILE);
-    let content = read_ledger(&ledger)?;
-    Ok(content.lines().any(|line| line.trim() == fingerprint))
-}
-
-fn read_ledger(ledger: &Path) -> NoteResult<String> {
-    match fs::symlink_metadata(ledger) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(err) => Err(NoteError::new(format!(
-            "unlock ledger {}: {err}",
-            ledger.display()
-        ))),
-        Ok(meta) if sig_os::is_symlink_or_reparse(&meta) => Err(NoteError::new(format!(
-            "unlock ledger {} must not be a symlink",
-            ledger.display()
-        ))),
-        Ok(meta) if !meta.is_file() => Err(NoteError::new(format!(
-            "unlock ledger {} is not a regular file",
-            ledger.display()
-        ))),
-        Ok(_) => fs::read_to_string(ledger).map_err(|err| {
-            NoteError::new(format!("read unlock ledger {}: {err}", ledger.display()))
-        }),
-    }
 }
 
 fn resolve_verifier(override_verifier: Option<&Path>) -> NoteResult<PathBuf> {
