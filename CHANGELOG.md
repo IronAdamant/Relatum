@@ -30,13 +30,20 @@
 - **Hardened `immutable: true` lock and honest threat model.**
   - Unlock signatures now cover a replay-proof `relatum-unlock-v1` payload
     (`action`, `id`, `before` stamp, `after` stamp; default namespace
-    `relatum-unlock`), so replaying a note's `.md.sig` sidecar, swapping the
-    new body/summary/target, reusing a signature across notes or actions, or
-    replaying after a change all fail closed.
+    `relatum-unlock`), and each consumed signature's normalized digest is
+    recorded in `<store>/.unlock-used`, so replaying a note's `.md.sig`
+    sidecar, swapping the new body/summary/target, reusing a signature across
+    notes or actions, or replaying after a revert (`V1 -> V2 -> V1`) all fail
+    closed.
   - Your signers file now lives at `<os-account-home>/.config/sigillum/allowed_signers`
     (resolved from the OS account record, ignoring `HOME` and `USERPROFILE`,
-    rejecting symlinks). Per-project `allowed_signers` files are no longer read
-    and emit a warning in `check` and `ready`.
+    rejecting symlinks and Windows NTFS junctions/reparse points on the file
+    and its ancestor directories up to `<os-account-home>`). Per-project
+    `allowed_signers` files are no longer read and emit a warning in `check`
+    and `ready`.
+  - Frontmatter injection guard: normalized bare `\r` in `fit_summary` (for
+    `new` and `append`) and rejected `\r`/`\n` in `author` (`new` and `edit`)
+    so single-line frontmatter fields cannot inject keys or corrupt headers.
   - Verification invokes the system `ssh-keygen` directly by absolute path with
     a cleared environment (`SystemRoot` and `ProgramData` derived from
     `GetSystemDirectoryW` on Windows; `\\?\` prefixes stripped). `PATH` and

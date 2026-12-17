@@ -495,20 +495,25 @@ after: <exact new sha256-c1 stamp>
 ```
 
 Verification reads only the account's user-level signers file
-(`<os-account-home>/.config/sigillum/allowed_signers`, regular file, no
-symlinks; `HOME` and `USERPROFILE` ignored) and invokes the system `ssh-keygen`
-by absolute path with a cleared environment (`SystemRoot` and `ProgramData`
-derived from `GetSystemDirectoryW` on Windows; plain non-`\\?\` paths).
-`PATH`, `SIGILLUM_BIN`, and per-project `allowed_signers` files are never read.
-`relatum check` fails (exit 1) when an immutable note's `.sig` sidecar fails
-verification or the signers file is missing/unusable.
+(`<os-account-home>/.config/sigillum/allowed_signers`, regular file; symlinks
+and Windows NTFS junctions/reparse points on the file or any ancestor directory
+up to `<os-account-home>` are rejected; `HOME` and `USERPROFILE` ignored) and
+invokes the system `ssh-keygen` by absolute path with a cleared environment
+(`SystemRoot` and `ProgramData` derived from `GetSystemDirectoryW` on Windows;
+plain non-`\\?\` paths). `PATH`, `SIGILLUM_BIN`, and per-project
+`allowed_signers` files are never read. After each verified unlock write, the
+signature's whitespace-normalized SHA-256 digest is recorded in
+`<store>/.unlock-used`, rejecting replay even after reverting a note to an
+earlier stamp (`V1 -> V2 -> V1`). `relatum check` fails (exit 1) when an
+immutable note's `.sig` sidecar fails verification or the signers file is
+missing/unusable.
 
 **Threat-model boundary:** An agent with shell access can still modify files
-directly on disk, remove a `.sig` sidecar, or run another binary. The lock
-holds against every call through the installed `relatum` / `relatum-mcp`
-binaries regardless of arguments, environment variables, or store contents;
-the host harness's protected-files gate is what guards the signers file and
-immutable note files from direct shell writes.
+directly on disk, remove `.sig` sidecars or `.unlock-used`, or run another
+binary. The lock holds against every call through the installed `relatum` /
+`relatum-mcp` binaries regardless of arguments, environment variables, or
+store contents; the host harness's protected-files gate is what guards the
+signers file and immutable note files from direct shell writes.
 
 An argument of the
 wrong type, or a missing one, is a one-line error starting `invalid

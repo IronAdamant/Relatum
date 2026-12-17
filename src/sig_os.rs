@@ -61,6 +61,24 @@ pub fn user_signers_file() -> Option<PathBuf> {
     })
 }
 
+/// True when `meta` is a symlink or (on Windows) any NTFS reparse point
+/// including unprivileged directory junctions (`FILE_ATTRIBUTE_REPARSE_POINT`).
+pub fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Inspect a signers file path for `ready --json`:
 /// `"present"`, `"missing"`, or `"unusable: <why>"`.
 pub fn signers_file_state(path: Option<&Path>) -> String {
@@ -73,7 +91,7 @@ pub fn signers_file_state(path: Option<&Path>) -> String {
     match fs::symlink_metadata(path) {
         Err(err) if err.kind() == ErrorKind::NotFound => "missing".to_string(),
         Err(err) => format!("unusable: {err}"),
-        Ok(meta) if meta.file_type().is_symlink() => "unusable: symlink".to_string(),
+        Ok(meta) if is_symlink_or_reparse(&meta) => "unusable: symlink".to_string(),
         Ok(meta) if !meta.is_file() => "unusable: not a regular file".to_string(),
         Ok(_) => match fs::File::open(path) {
             Ok(_) => "present".to_string(),
@@ -82,15 +100,36 @@ pub fn signers_file_state(path: Option<&Path>) -> String {
     }
 }
 
-/// Check whether the signers file's `.config/sigillum` parent directory itself
-/// is a symlink (rejects swapping the directory under the filename).
+/// Check whether any ancestor directory of `signers_path` (walking up to the
+/// OS account home, covering both `.config/sigillum` and `.config`, or
+/// parent/grandparent for custom test paths) is a symlink or Windows NTFS
+/// junction/reparse point.
 pub fn symlink_parent_reason(signers_path: &Path) -> Option<&'static str> {
-    if let Some(parent) = signers_path.parent() {
-        if let Ok(meta) = fs::symlink_metadata(parent) {
-            if meta.file_type().is_symlink() {
-                return Some("parent directory is a symlink");
+    let stop_at = os_account_home().filter(|home| signers_path.starts_with(home));
+    symlink_ancestor_reason_until(signers_path, stop_at.as_deref())
+}
+
+/// Walk ancestor directories of `path` strictly below `stop_at` (or up to two
+/// directory levels when `stop_at` is `None`, avoiding OS temp-dir symlinks
+/// like `/var` on macOS) and reject any symlink or Windows reparse point.
+pub fn symlink_ancestor_reason_until(path: &Path, stop_at: Option<&Path>) -> Option<&'static str> {
+    let mut cursor = path.parent();
+    let mut depth = 0usize;
+    while let Some(dir) = cursor {
+        if let Some(stop) = stop_at {
+            if same_file_path(dir, stop) || !dir.starts_with(stop) {
+                break;
+            }
+        } else if depth >= 2 || dir.parent().is_none() {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if is_symlink_or_reparse(&meta) {
+                return Some("ancestor directory is a symlink or junction");
             }
         }
+        depth += 1;
+        cursor = dir.parent();
     }
     None
 }
@@ -109,7 +148,7 @@ pub fn system_verifier() -> Option<PathBuf> {
         }
         for candidate in candidates {
             if let Ok(meta) = fs::symlink_metadata(&candidate) {
-                if !meta.file_type().is_symlink() && meta.is_file() {
+                if !is_symlink_or_reparse(&meta) && meta.is_file() {
                     return Some(plain_path(&candidate));
                 }
             }

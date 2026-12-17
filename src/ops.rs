@@ -192,7 +192,8 @@ pub struct Fitted {
 }
 
 pub fn fit_summary(summary: &str) -> NoteResult<Fitted> {
-    let whole = summary.trim();
+    let normalized = summary.replace("\r\n", "\n").replace('\r', "\n");
+    let whole = normalized.trim();
     if whole.is_empty() {
         return Err(NoteError::new("missing summary"));
     }
@@ -228,7 +229,7 @@ pub fn fit_summary(summary: &str) -> NoteResult<Fitted> {
     };
     Ok(Fitted {
         summary: fitted,
-        whole: Some(whole.replace("\r\n", "\n").replace('\r', "\n")),
+        whole: Some(whole.to_string()),
         why: Some(format!(
             "{what}, and the whole text is the first paragraph of the body"
         )),
@@ -299,6 +300,9 @@ fn prepare_note(
         ("summary".into(), MetaVal::Str(summary.to_string())),
     ];
     if let Some(author) = author {
+        if author.contains(['\n', '\r']) {
+            return Err(NoteError::new("author must be one line"));
+        }
         if author.trim().is_empty() {
             return Err(NoteError::new("empty author"));
         }
@@ -424,13 +428,21 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
                 )),
             ));
         }
-        let old = match item.supersedes.filter(|old| !old.is_empty()) {
+        let old = match item
+            .supersedes
+            .map(|old| old.trim().to_string())
+            .filter(|old| !old.is_empty())
+        {
             None => None,
             Some(old) => {
                 Some(plan_supersede(root, &old, &item.id, &plan).map_err(|err| at(index, err))?)
             }
         };
-        let amended = match item.amends.filter(|target| !target.is_empty()) {
+        let amended = match item
+            .amends
+            .map(|target| target.trim().to_string())
+            .filter(|target| !target.is_empty())
+        {
             None => None,
             Some(target) => {
                 if old.as_ref().is_some_and(|(old_id, ..)| old_id == &target) {
@@ -547,6 +559,14 @@ fn plan_supersede(
     {
         return Err(fail(format!(
             "{old} is superseded by another note in this call"
+        )));
+    }
+    if plan
+        .iter()
+        .any(|item| item.amended.as_ref().is_some_and(|(seen, ..)| seen == old))
+    {
+        return Err(fail(format!(
+            "{old} is amended by another note in this call"
         )));
     }
     let before = std::fs::read(&path).map_err(|err| fail(err.to_string()))?;
@@ -1103,6 +1123,9 @@ pub fn edit_note_with_policy(
     unlock: Option<&crate::sig::Unlock<'_>>,
     policy: &crate::sig::VerifyPolicy<'_>,
 ) -> NoteResult<Edited> {
+    if author.contains(['\n', '\r']) {
+        return Err(NoteError::new("author must be one line"));
+    }
     let author = author.trim();
     if author.is_empty() {
         return Err(NoteError::new("empty author"));
@@ -1117,7 +1140,7 @@ pub fn edit_note_with_policy(
             "nothing to change: pass summary, body, tags, or amends",
         ));
     }
-    let (_, path) = store::resolve_read_path(root, note_id)?;
+    let (eff_root, path) = store::resolve_read_path(root, note_id)?;
     let before_text = store::load_text(root, note_id)?;
     let before_stamp = stamp::of_text(&before_text);
     let mut note = meta::parse(&before_text);
@@ -1171,7 +1194,8 @@ pub fn edit_note_with_policy(
     note.set("updated", MetaVal::Str(today.clone()));
     let text = meta::render(&note);
     let after_stamp = stamp::of_text(&text);
-    crate::sig::check_immutable_write_with(
+    let verified = crate::sig::check_immutable_write_with(
+        &eff_root,
         note_id,
         "edit",
         &before_stamp,
@@ -1194,6 +1218,7 @@ pub fn edit_note_with_policy(
             Some((target_id, stamp::of_text(&target_after)))
         }
     };
+    crate::sig::record_consumed_unlock(&eff_root, verified.as_ref())?;
     Ok(Edited {
         updated: today,
         stamp: after_stamp,
@@ -1238,7 +1263,7 @@ pub fn supersede_note_with_policy(
     if old == new {
         return Err(NoteError::new("a note cannot supersede itself"));
     }
-    let (_, path) = store::resolve_read_path(root, old)?;
+    let (eff_root, path) = store::resolve_read_path(root, old)?;
     let before_text = store::load_text(root, old)?;
     let before_stamp = stamp::of_text(&before_text);
     let mut note = meta::parse(&before_text);
@@ -1260,7 +1285,8 @@ pub fn supersede_note_with_policy(
     note.set("updated", MetaVal::Str(clock::today()));
     let text = meta::render(&note);
     let after_stamp = stamp::of_text(&text);
-    crate::sig::check_immutable_write_with(
+    let verified = crate::sig::check_immutable_write_with(
+        &eff_root,
         old,
         "supersede",
         &before_stamp,
@@ -1270,6 +1296,7 @@ pub fn supersede_note_with_policy(
         policy,
     )?;
     meta::write_note_file(&path, &text).map_err(|err| NoteError::new(err.to_string()))?;
+    crate::sig::record_consumed_unlock(&eff_root, verified.as_ref())?;
     Ok((old.to_string(), new.to_string(), after_stamp))
 }
 

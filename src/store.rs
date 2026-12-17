@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// Durable repo-tracked `_shared/` tier paired with an externalized
-/// `$SWARMNOTES_DIR` scratch store (Contract 6 §3, `IDEA-15`).
+/// `$SWARMNOTES_DIR` scratch store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedTier {
     /// Directory holding `_shared/*` markdown files (e.g. `<repo>/.swarmnotes/_shared`).

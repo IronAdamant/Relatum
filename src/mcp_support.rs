@@ -180,9 +180,6 @@ pub(crate) fn unknown_keys_warning(tool: &str, args: &Value, known: &[&str]) -> 
     ))
 }
 
-/// True when `text` as a whole names one note (possibly with a file path
-/// containing spaces, a `#section`, or an `@stamp`), so whitespace must not
-/// split it into pieces.
 fn single_id_candidate(text: &str) -> bool {
     let (id_and_anchor, _) = crate::stamp::split_pinned(text);
     let (raw_id, _) = crate::section::split_anchor(id_and_anchor);
@@ -199,21 +196,8 @@ pub(crate) fn check_optional_str(tool: &str, args: &Value, key: &str) -> Result<
 pub(crate) fn optional_tags(tool: &str, args: &Value) -> Result<Option<Vec<String>>, InvokeErr> {
     match lookup(args, "tags") {
         None | Some(Value::Null) => Ok(None),
-        // Tags in one string, as the command line takes them.
         Some(Value::String(text)) => Ok(Some(tag_words(text))),
-        Some(Value::Array(items)) => {
-            let mut out = Vec::new();
-            for item in items {
-                match item {
-                    Value::String(text) => out.push(text.clone()),
-                    _ => {
-                        let list = Value::Array(items.clone());
-                        return Err(type_error(tool, "tags", Want::StrList, &list));
-                    }
-                }
-            }
-            Ok(Some(out))
-        }
+        Some(Value::Array(items)) => strings_of(tool, "tags", items).map(Some),
         Some(value) => Err(type_error(tool, "tags", Want::StrList, value)),
     }
 }
@@ -302,7 +286,6 @@ impl Want {
 /// Every validation error starts with this.
 pub(crate) const INVALID: &str = "invalid arguments: ";
 
-/// Required arguments of each tool, in schema order.
 fn required_of(tool: &str) -> &'static [&'static str] {
     if tool == prog::tool("new") {
         &["id", "kind", "summary", "body"]
@@ -362,8 +345,6 @@ fn missing(tool: &str, key: &str, args: &Value) -> InvokeErr {
     }
 }
 
-/// Name common parameter aliases (e.g. `title` -> `summary`, `content` -> `body`)
-/// when a call missed a required parameter and sent an alias instead.
 fn alias_hint(missing_fields: &[String], args: &Value) -> String {
     const ALIASES: &[(&str, &str)] = &[
         ("title", "summary"),
@@ -374,12 +355,13 @@ fn alias_hint(missing_fields: &[String], args: &Value) -> String {
         ("path", "id"),
         ("type", "kind"),
     ];
-    let mut hints = Vec::new();
-    for (sent, want) in ALIASES {
-        if missing_fields.iter().any(|field| field == want) && lookup(args, sent).is_some() {
-            hints.push(format!("use {want} instead of {sent}"));
-        }
-    }
+    let hints: Vec<String> = ALIASES
+        .iter()
+        .filter(|(sent, want)| {
+            missing_fields.iter().any(|f| f == want) && lookup(args, sent).is_some()
+        })
+        .map(|(sent, want)| format!("use {want} instead of {sent}"))
+        .collect();
     if hints.is_empty() {
         String::new()
     } else {

@@ -809,7 +809,7 @@ fn new_batch(
                 .map(|old| json::obj(vec![("old", json::s(old)), ("new", json::s(&item.id))]))
         })
         .collect();
-    let warnings: Vec<Value> = added
+    let mut warnings: Vec<Value> = added
         .iter()
         .flat_map(|item| {
             item.warnings
@@ -817,6 +817,9 @@ fn new_batch(
                 .map(|warn| json::s(&format!("{}: {warn}", item.id)))
         })
         .collect();
+    if let Some(warn) = unknown_keys_warning(name, args, &["notes"]) {
+        warnings.push(json::s(&warn));
+    }
     let mut result = vec![("ids", json::arr(ids))];
     if !superseded.is_empty() {
         result.push(("superseded", json::arr(superseded)));
@@ -849,7 +852,7 @@ fn written(notes: &[(&str, &str)]) -> Value {
 }
 
 /// `written` for `add_notes`: the new notes, then the notes they marked
-/// superseded or amended.
+/// superseded or amended (deduplicated per note id, keeping the final stamp).
 fn written_of(added: &[ops::Added]) -> Value {
     let mut notes: Vec<(&str, &str)> = added
         .iter()
@@ -857,13 +860,21 @@ fn written_of(added: &[ops::Added]) -> Value {
         .collect();
     for item in added {
         if let (Some(old), Some(stamp)) = (&item.superseded, &item.superseded_stamp) {
-            notes.push((old, stamp));
+            push_written(&mut notes, old, stamp);
         }
         if let (Some(target), Some(stamp)) = (&item.amended, &item.amended_stamp) {
-            notes.push((target, stamp));
+            push_written(&mut notes, target, stamp);
         }
     }
     written(&notes)
+}
+
+fn push_written<'a>(notes: &mut Vec<(&'a str, &'a str)>, id: &'a str, stamp: &'a str) {
+    if let Some(entry) = notes.iter_mut().find(|(seen, _)| *seen == id) {
+        entry.1 = stamp;
+    } else {
+        notes.push((id, stamp));
+    }
 }
 
 /// One note of a `get` reply. `stamp` is the stamp of the note returned

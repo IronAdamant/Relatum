@@ -172,7 +172,7 @@ pub fn append_entry_with_policy(
         }
     }
     // Again: a log just created under _shared may live in the other tier.
-    let (_, path) = store::resolve_read_path(root, note_id)?;
+    let (eff_root, path) = store::resolve_read_path(root, note_id)?;
     let _lock = Lock::take(&path)?;
     let before_text = busy_retry(|| store::load_text(root, note_id))?;
     let before_stamp = crate::stamp::of_text(&before_text);
@@ -223,7 +223,8 @@ pub fn append_entry_with_policy(
     note.set("updated", MetaVal::Str(today.clone()));
     let text = meta::render(&note);
     let after_stamp = crate::stamp::of_text(&text);
-    crate::sig::check_immutable_write_with(
+    let verified = crate::sig::check_immutable_write_with(
+        &eff_root,
         note_id,
         "append",
         &before_stamp,
@@ -235,6 +236,7 @@ pub fn append_entry_with_policy(
     busy_retry(|| {
         meta::write_note_file(&path, &text).map_err(|err| NoteError::new(err.to_string()))
     })?;
+    crate::sig::record_consumed_unlock(&eff_root, verified.as_ref())?;
     Ok(Appended {
         heading: heading_line,
         sections: section_starts(&note.body).len(),

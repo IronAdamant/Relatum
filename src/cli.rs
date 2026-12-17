@@ -80,10 +80,16 @@ fn dispatch(
             let added = ops::add_notes(&root, notes, true)
                 .map_err(|error| NoteError::new(format!("{error} (nothing was written)")))?;
             for item in added {
+                for warn in &item.warnings {
+                    err.push_str(&format!("{prog_name}: warning: {}: {warn}\n", item.id));
+                }
                 out.push_str(&item.id);
                 out.push('\n');
                 if let Some(old) = item.superseded {
                     out.push_str(&format!("{old} -> {}\n", item.id));
+                }
+                if let Some(target) = item.amended {
+                    out.push_str(&format!("{} amends {target}\n", item.id));
                 }
             }
             Ok(0)

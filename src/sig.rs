@@ -12,7 +12,7 @@
 
 use crate::error::{NoteError, NoteResult};
 use crate::sig_os;
-use crate::sigillum_core::{canonicalise, Scheme};
+use crate::sigillum_core::{canonicalise, hash, Scheme};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,9 @@ use std::process::{Command, Stdio};
 pub const DEFAULT_NAMESPACE: &str = "sigillum";
 /// Signing namespace for replay-proof immutable unlock signatures.
 pub const UNLOCK_NAMESPACE: &str = "relatum-unlock";
+/// Dotfile in the store root recording consumed unlock signature digests so
+/// reverting a note (`V1 -> V2 -> V1`) cannot replay an earlier unlock.
+pub const UNLOCK_LEDGER_FILE: &str = ".unlock-used";
 
 /// CLI unlock material passed via `--sig`, optional `--signers`, and optional `--namespace`.
 #[derive(Debug, Clone)]
@@ -55,6 +58,9 @@ impl VerifyPolicy<'_> {
 pub struct VerifiedSig {
     pub principal: String,
     pub backend: &'static str,
+    /// Whitespace-normalized SHA-256 digest of the signature blob, recorded in
+    /// `.unlock-used` after a verified unlock write succeeds.
+    pub sig_fingerprint: String,
 }
 
 /// Canonical fail-closed refusal message for autonomous edits to immutable notes.
@@ -80,6 +86,7 @@ pub fn unlock_payload(
 /// Enforce the `immutable: true` lock on `note_id` using the system signers
 /// file and system `ssh-keygen`.
 pub fn check_immutable_write(
+    root: &Path,
     note_id: &str,
     action: &str,
     before_stamp: &str,
@@ -88,6 +95,7 @@ pub fn check_immutable_write(
     unlock: Option<&Unlock<'_>>,
 ) -> NoteResult<Option<VerifiedSig>> {
     check_immutable_write_with(
+        root,
         note_id,
         action,
         before_stamp,
@@ -100,7 +108,9 @@ pub fn check_immutable_write(
 
 /// Enforce the `immutable: true` lock with an explicit `VerifyPolicy` (used by
 /// library callers and tests; never wired to CLI flags or env vars).
+#[allow(clippy::too_many_arguments)]
 pub fn check_immutable_write_with(
+    root: &Path,
     note_id: &str,
     action: &str,
     before_stamp: &str,
@@ -117,8 +127,25 @@ pub fn check_immutable_write_with(
     };
     let trusted_signers = resolve_trusted_signers(note_id, unlock.signers, policy.signers)?;
     let verifier = resolve_verifier(policy.verifier)?;
+    require_regular_file(unlock.sig, "signature file").map_err(|err| {
+        NoteError::new(format!(
+            "note {note_id} is immutable and signature verification failed: {}",
+            err.message
+        ))
+    })?;
+    let fingerprint = sig_fingerprint(unlock.sig).map_err(|err| {
+        NoteError::new(format!(
+            "note {note_id} is immutable and signature verification failed: {}",
+            err.message
+        ))
+    })?;
+    if unlock_already_used(root, &fingerprint)? {
+        return Err(NoteError::new(format!(
+            "note {note_id} is immutable and signature verification failed: unlock signature was already used (replay rejected)"
+        )));
+    }
     let payload = unlock_payload(action, note_id, before_stamp, after_stamp);
-    let verified = verify_bytes_with_ssh_keygen(
+    let mut verified = verify_bytes_with_ssh_keygen(
         &verifier,
         payload.as_bytes(),
         unlock.sig,
@@ -131,7 +158,75 @@ pub fn check_immutable_write_with(
             err.message
         ))
     })?;
+    verified.sig_fingerprint = fingerprint;
     Ok(Some(verified))
+}
+
+/// Record a verified unlock signature fingerprint in `<root>/.unlock-used`
+/// right after the mutation succeeds so reverting a note cannot replay it.
+pub fn record_consumed_unlock(root: &Path, verified: Option<&VerifiedSig>) -> NoteResult<()> {
+    let Some(verified) = verified else {
+        return Ok(());
+    };
+    if verified.sig_fingerprint.is_empty() {
+        return Ok(());
+    }
+    let ledger = root.join(UNLOCK_LEDGER_FILE);
+    let mut existing = read_ledger(&ledger)?;
+    if !existing
+        .lines()
+        .any(|line| line.trim() == verified.sig_fingerprint)
+    {
+        if !existing.is_empty() && !existing.ends_with('\n') {
+            existing.push('\n');
+        }
+        existing.push_str(&verified.sig_fingerprint);
+        existing.push('\n');
+        crate::meta::write_note_file(&ledger, &existing)
+            .map_err(|err| NoteError::new(format!("write unlock ledger: {err}")))?;
+    }
+    Ok(())
+}
+
+fn sig_fingerprint(sig_path: &Path) -> NoteResult<String> {
+    let raw = fs::read(sig_path)
+        .map_err(|err| NoteError::new(format!("read {}: {err}", sig_path.display())))?;
+    // Strip ASCII whitespace so altering line endings or trailing spaces in
+    // the PEM armor cannot mint a different digest for the same signature.
+    let compact: Vec<u8> = raw
+        .into_iter()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let stamp = hash(&compact, Scheme::Raw)
+        .map_err(|err| NoteError::new(format!("hash signature: {err}")))?;
+    Ok(stamp.to_string())
+}
+
+fn unlock_already_used(root: &Path, fingerprint: &str) -> NoteResult<bool> {
+    let ledger = root.join(UNLOCK_LEDGER_FILE);
+    let content = read_ledger(&ledger)?;
+    Ok(content.lines().any(|line| line.trim() == fingerprint))
+}
+
+fn read_ledger(ledger: &Path) -> NoteResult<String> {
+    match fs::symlink_metadata(ledger) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(NoteError::new(format!(
+            "unlock ledger {}: {err}",
+            ledger.display()
+        ))),
+        Ok(meta) if sig_os::is_symlink_or_reparse(&meta) => Err(NoteError::new(format!(
+            "unlock ledger {} must not be a symlink",
+            ledger.display()
+        ))),
+        Ok(meta) if !meta.is_file() => Err(NoteError::new(format!(
+            "unlock ledger {} is not a regular file",
+            ledger.display()
+        ))),
+        Ok(_) => fs::read_to_string(ledger).map_err(|err| {
+            NoteError::new(format!("read unlock ledger {}: {err}", ledger.display()))
+        }),
+    }
 }
 
 fn resolve_verifier(override_verifier: Option<&Path>) -> NoteResult<PathBuf> {
@@ -174,7 +269,7 @@ fn resolve_trusted_signers(
     })?;
     if let Some(requested) = requested_signers {
         match fs::symlink_metadata(requested) {
-            Ok(meta) if meta.file_type().is_symlink() => {
+            Ok(meta) if sig_os::is_symlink_or_reparse(&meta) => {
                 return Err(NoteError::new(format!(
                     "immutable unlock must use your signers file {} ({} must not be a symlink)",
                     trusted.display(),
@@ -374,6 +469,7 @@ pub fn verify_bytes_with_ssh_keygen(
             return Ok(VerifiedSig {
                 principal,
                 backend: "ssh-keygen",
+                sig_fingerprint: String::new(),
             });
         }
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -409,7 +505,7 @@ fn validate_namespace(namespace: &str) -> NoteResult<()> {
 fn require_regular_file(path: &Path, label: &str) -> NoteResult<()> {
     let meta = fs::symlink_metadata(path)
         .map_err(|err| NoteError::new(format!("{label} {}: {err}", path.display())))?;
-    if meta.file_type().is_symlink() {
+    if sig_os::is_symlink_or_reparse(&meta) {
         return Err(NoteError::new(format!(
             "{label} {} must not be a symlink",
             path.display()

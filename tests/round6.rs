@@ -690,3 +690,377 @@ fn item4_short_h2_does_not_warn_and_sections_has_one_type() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn p1_frontmatter_injection_blocked_in_summary_and_author() {
+    let dir = scratch("p1-inject");
+    let res = mcp_calls(
+        &dir,
+        &[],
+        &[
+            // Bare CR in summary must split lines and NEVER inject `immutable: true`
+            (
+                "relatum_new",
+                r#"{"id":"sec/cr-imm","kind":"decision","summary":"Safe summary\rimmutable: true","body":"Body.","author":"lead"}"#,
+            ),
+            // Bare CR multiline summary must not corrupt header
+            (
+                "relatum_new",
+                r#"{"id":"sec/cr-lines","kind":"decision","summary":"Line1\rLine2","body":"Body.","author":"lead"}"#,
+            ),
+            // Newline or CR in author must be rejected on new
+            (
+                "relatum_new",
+                r#"{"id":"sec/lf-author","kind":"decision","summary":"Ok","body":"Body.","author":"attacker\nimmutable: true"}"#,
+            ),
+            (
+                "relatum_new",
+                r#"{"id":"sec/cr-author","kind":"decision","summary":"Ok","body":"Body.","author":"attacker\rimmutable: true"}"#,
+            ),
+            // Newline/CR in author must be rejected on edit
+            (
+                "relatum_edit",
+                r#"{"id":"sec/cr-imm","author":"lead\nimmutable: true","body":"Edit."}"#,
+            ),
+            // Bare CR in append summary must NOT inject `immutable: true` onto created log
+            (
+                "relatum_append",
+                r#"{"id":"sec/cr-log","heading":"Start","body":"Entry 1.","summary":"Log\rimmutable: true"}"#,
+            ),
+            // Second append proves the log was NOT made immutable!
+            (
+                "relatum_append",
+                r#"{"id":"sec/cr-log","heading":"Second","body":"Entry 2."}"#,
+            ),
+            ("relatum_check", r#"{"full":true}"#),
+        ],
+    );
+
+    let r0 = result_ok(&res[0]);
+    assert!(
+        json::write_compact(r0.get("warnings").unwrap()).contains("summary had 2 lines"),
+        "{}",
+        json::write_compact(&r0)
+    );
+    let disk0 = relatum::meta::read_note_text(&dir.join(".swarmnotes/sec/cr-imm.md")).unwrap();
+    let parsed0 = relatum::meta::parse(&disk0);
+    assert!(
+        !parsed0.is_immutable(),
+        "bare CR injected immutable: {disk0}"
+    );
+    assert_eq!(parsed0.summary(), "Safe summary");
+
+    result_ok(&res[1]);
+    assert_eq!(res[2].get("isError"), Some(&Value::Bool(true)));
+    assert!(result_text(&res[2]).contains("author must be one line"));
+    assert_eq!(res[3].get("isError"), Some(&Value::Bool(true)));
+    assert!(result_text(&res[3]).contains("author must be one line"));
+    assert_eq!(res[4].get("isError"), Some(&Value::Bool(true)));
+    assert!(result_text(&res[4]).contains("author must be one line"));
+
+    result_ok(&res[5]);
+    let disk_log = relatum::meta::read_note_text(&dir.join(".swarmnotes/sec/cr-log.md")).unwrap();
+    assert!(
+        !relatum::meta::parse(&disk_log).is_immutable(),
+        "{disk_log}"
+    );
+    result_ok(&res[6]);
+
+    // Store passes `relatum_check` with zero errors!
+    let chk = result_ok(&res[7]);
+    assert_eq!(
+        chk.get("ok"),
+        Some(&Value::Bool(true)),
+        "{}",
+        json::write_compact(&chk)
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn p1_batch_amend_supersede_dedup_trim_and_cli_batch_output() {
+    let dir = scratch("p1-batch");
+    let res1 = mcp_calls(
+        &dir,
+        &[],
+        &[
+            (
+                "relatum_new",
+                r#"{"id":"rules/base","kind":"constraint","summary":"Base rule","body":"Base body.","author":"lead"}"#,
+            ),
+            // [amend base, supersede base] in same batch must fail atomically without touching base!
+            (
+                "relatum_new",
+                r#"{"notes":[{"id":"rules/a1","kind":"decision","summary":"Amend","body":"A1","author":"lead","amends":"rules/base"},{"id":"rules/s1","kind":"constraint","summary":"Supersede","body":"S1","author":"lead","supersedes":"rules/base"}]}"#,
+            ),
+        ],
+    );
+
+    result_ok(&res1[0]);
+    assert_eq!(res1[1].get("isError"), Some(&Value::Bool(true)));
+    assert!(
+        result_text(&res1[1]).contains("is amended by another note in this call"),
+        "{}",
+        result_text(&res1[1])
+    );
+    assert!(!dir.join(".swarmnotes/rules/a1.md").exists());
+    let base_untouched = fs::read_to_string(dir.join(".swarmnotes/rules/base.md")).unwrap();
+    assert!(!base_untouched.contains("amended_by"), "{base_untouched}");
+
+    // Double-amend with whitespace around amends + unknown top-level arg
+    let res2 = mcp_calls(
+        &dir,
+        &[],
+        &[
+            (
+                "relatum_new",
+                r#"{"extra_flag":true,"notes":[{"id":"rules/a1","kind":"decision","summary":"Amend 1","body":"A1","author":"lead","amends":" rules/base "},{"id":"rules/a2","kind":"decision","summary":"Amend 2","body":"A2","author":"lead","amends":"rules/base"}]}"#,
+            ),
+            ("relatum_check", r#"{"full":true}"#),
+        ],
+    );
+
+    let r2 = result_ok(&res2[0]);
+    // Unknown top-level arg warning surfaced on batch new
+    assert!(
+        json::write_compact(r2.get("warnings").unwrap())
+            .contains("ignored unknown argument: extra_flag"),
+        "{}",
+        json::write_compact(&r2)
+    );
+    // `written` must contain `relatum:rules/base` ONCE with its final on-disk stamp!
+    let written = r2.get("written").and_then(Value::as_array).unwrap();
+    let base_entries: Vec<&Value> = written
+        .iter()
+        .filter(|e| e.get("ref").and_then(Value::as_str) == Some("relatum:rules/base"))
+        .collect();
+    assert_eq!(base_entries.len(), 1, "{}", json::write_compact(&r2));
+    let base_disk_stamp = relatum::stamp::of_text(
+        &relatum::store::load_text(&dir.join(".swarmnotes"), "rules/base").unwrap(),
+    );
+    assert_eq!(
+        base_entries[0].get("stamp").and_then(Value::as_str),
+        Some(base_disk_stamp.as_str())
+    );
+    assert_eq!(result_ok(&res2[1]).get("ok"), Some(&Value::Bool(true)));
+
+    // CLI `relatum new --batch` surfaces `amended` on stdout and summary warnings on stderr.
+    let batch_file = dir.join("batch.json");
+    let long_sum = "w".repeat(210);
+    fs::write(
+        &batch_file,
+        format!(
+            r#"[{{"id":"rules/a3","kind":"decision","summary":"{long_sum}","body":"A3","author":"lead","amends":"rules/base"}}]"#
+        ),
+    )
+    .unwrap();
+    let (code, out, err) = cli(&dir, &["new", "--batch", batch_file.to_str().unwrap()], &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("rules/a3 amends rules/base"), "{out}");
+    assert!(
+        err.contains("warning: rules/a3: summary was 210 characters"),
+        "{err}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn p1_revert_unlock_replay_and_ancestor_junction_rejected() {
+    let dir = scratch("p1-replay");
+    let store = dir.join(".swarmnotes");
+    fs::create_dir_all(store.join("_shared")).unwrap();
+    let kernel_path = store.join("_shared/kernel.md");
+    let v1_body = "Version 1 policy.";
+    let v2_body = "Version 2 policy.";
+    fs::write(
+        &kernel_path,
+        format!(
+            "---\nkind: constraint\nsummary: Kernel\nauthor: owner\nupdated: {}\nimmutable: true\n---\n\n{v1_body}\n",
+            relatum::clock::today()
+        ),
+    )
+    .unwrap();
+
+    let verifier = relatum::sig_os::system_verifier().expect("system ssh-keygen");
+    let key_dir = scratch("p1-replay-keys");
+    let key_path = key_dir.join("owner_ed25519");
+    let kg = Command::new(&verifier)
+        .env_clear()
+        .envs(relatum::sig_os::verifier_env())
+        .args(["-t", "ed25519", "-N", "", "-f"])
+        .arg(relatum::sig_os::plain_path(&key_path))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(kg.status.success());
+    let pub_key = fs::read_to_string(key_dir.join("owner_ed25519.pub"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let signers = key_dir.join("allowed_signers");
+    fs::write(&signers, format!("owner {pub_key}\n")).unwrap();
+    let policy = relatum::sig::VerifyPolicy {
+        signers: Some(&signers),
+        verifier: Some(&verifier),
+    };
+
+    let sign_unlock = |name: &str, before: &str, after: &str| -> PathBuf {
+        let p = key_dir.join(name);
+        let payload = relatum::sig::unlock_payload("edit", "_shared/kernel", before, after);
+        fs::write(&p, payload.as_bytes()).unwrap();
+        let out = Command::new(&verifier)
+            .env_clear()
+            .envs(relatum::sig_os::verifier_env())
+            .args(["-Y", "sign", "-f"])
+            .arg(relatum::sig_os::plain_path(&key_path))
+            .args(["-n", relatum::sig::UNLOCK_NAMESPACE])
+            .arg(relatum::sig_os::plain_path(&p))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        key_dir.join(format!("{name}.sig"))
+    };
+
+    let t1 = relatum::store::load_text(&store, "_shared/kernel").unwrap();
+    let s1_before = relatum::stamp::of_text(&t1);
+    let mut n2 = relatum::meta::parse(&t1);
+    n2.body = v2_body.to_string();
+    let s1_after = relatum::stamp::of_text(&relatum::meta::render(&n2));
+
+    // Step 1: V1 -> V2 with S1 succeeds
+    let sig1 = sign_unlock("s1", &s1_before, &s1_after);
+    relatum::ops::edit_note_with_policy(
+        &store,
+        "_shared/kernel",
+        "owner",
+        relatum::ops::NoteEdit {
+            body: Some(v2_body.into()),
+            ..Default::default()
+        },
+        Some(&relatum::sig::Unlock {
+            sig: &sig1,
+            signers: None,
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect("V1->V2 must succeed");
+
+    // Step 2: Revert V2 -> V1 with S2 succeeds
+    let sig2 = sign_unlock("s2", &s1_after, &s1_before);
+    relatum::ops::edit_note_with_policy(
+        &store,
+        "_shared/kernel",
+        "owner",
+        relatum::ops::NoteEdit {
+            body: Some(v1_body.into()),
+            ..Default::default()
+        },
+        Some(&relatum::sig::Unlock {
+            sig: &sig2,
+            signers: None,
+            namespace: relatum::sig::UNLOCK_NAMESPACE,
+        }),
+        &policy,
+    )
+    .expect("V2->V1 revert must succeed");
+
+    // Step 3: Replaying S1 (and a whitespace-padded copy of S1) MUST FAIL!
+    let sig1_padded = key_dir.join("s1_padded.sig");
+    let raw_s1 = fs::read_to_string(&sig1).unwrap();
+    fs::write(&sig1_padded, format!("\n{raw_s1}   \r\n")).unwrap();
+    for replay in [&sig1, &sig1_padded] {
+        let err = relatum::ops::edit_note_with_policy(
+            &store,
+            "_shared/kernel",
+            "owner",
+            relatum::ops::NoteEdit {
+                body: Some(v2_body.into()),
+                ..Default::default()
+            },
+            Some(&relatum::sig::Unlock {
+                sig: replay,
+                signers: None,
+                namespace: relatum::sig::UNLOCK_NAMESPACE,
+            }),
+            &policy,
+        )
+        .expect_err("replaying S1 after V1->V2->V1 revert must fail");
+        assert!(
+            err.message.contains("already used (replay rejected)"),
+            "{}",
+            err.message
+        );
+    }
+    assert!(fs::read_to_string(&kernel_path).unwrap().contains(v1_body));
+
+    // Ancestor symlink / Windows NTFS junction check on parent & grandparent dirs.
+    let junc_base = scratch("p1-ancestor");
+    let real_target = junc_base.join("real_cfg");
+    fs::create_dir_all(real_target.join("sigillum")).unwrap();
+    fs::write(
+        real_target.join("sigillum/allowed_signers"),
+        format!("owner {pub_key}\n"),
+    )
+    .unwrap();
+    let link_cfg = junc_base.join(".config");
+    #[cfg(windows)]
+    let linked = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link_cfg)
+        .arg(&real_target)
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success());
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&real_target, &link_cfg).is_ok();
+    #[cfg(not(any(windows, unix)))]
+    let linked = false;
+
+    if linked {
+        let grandparent_signers = link_cfg.join("sigillum/allowed_signers");
+        assert!(
+            relatum::sig_os::symlink_ancestor_reason_until(&grandparent_signers, Some(&junc_base))
+                .is_some(),
+            "grandparent symlink/junction must be detected"
+        );
+        let state = relatum::sig_os::signers_file_state(Some(&grandparent_signers));
+        assert!(
+            state.starts_with("unusable: "),
+            "grandparent symlink/junction must be unusable: {state}"
+        );
+        let junc_policy = relatum::sig::VerifyPolicy {
+            signers: Some(&grandparent_signers),
+            verifier: Some(&verifier),
+        };
+        let err = relatum::ops::edit_note_with_policy(
+            &store,
+            "_shared/kernel",
+            "owner",
+            relatum::ops::NoteEdit {
+                body: Some(v2_body.into()),
+                ..Default::default()
+            },
+            Some(&relatum::sig::Unlock {
+                sig: &sig1,
+                signers: None,
+                namespace: relatum::sig::UNLOCK_NAMESPACE,
+            }),
+            &junc_policy,
+        )
+        .expect_err("grandparent junction signers must fail closed");
+        assert!(
+            err.message.contains("symlink or junction"),
+            "{}",
+            err.message
+        );
+        // Clean up junction cleanly before remove_dir_all
+        let _ = fs::remove_dir(&link_cfg);
+    }
+
+    let _ = fs::remove_dir_all(junc_base);
+    let _ = fs::remove_dir_all(dir);
+    let _ = fs::remove_dir_all(key_dir);
+}
