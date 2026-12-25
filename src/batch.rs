@@ -6,7 +6,7 @@ use crate::mcp_support::received;
 use crate::ops::{NewNote, TagsIn};
 
 /// The fields one note object may carry.
-pub const FIELDS: [&str; 8] = [
+pub const FIELDS: [&str; 10] = [
     "id",
     "kind",
     "summary",
@@ -15,6 +15,8 @@ pub const FIELDS: [&str; 8] = [
     "tags",
     "supersedes",
     "amends",
+    "tier",
+    "immutable",
 ];
 const REQUIRED: [&str; 4] = ["id", "kind", "summary", "body"];
 
@@ -117,6 +119,41 @@ fn note_from_json(index: usize, item: &Value) -> Result<NewNote, ItemError> {
         }
         Some(value) => return Err(wrong("tags", "a list of strings", "[\"net\"]", value)),
     };
+    let tier = match get("tier") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(raw)) => {
+            let parsed = raw
+                .parse::<i64>()
+                .ok()
+                .and_then(|n| crate::cleanroom::parse_tier_i64(n).ok());
+            match parsed {
+                Some(t) => Some(t.as_u8()),
+                None => {
+                    return Err(ItemError {
+                        field: format!("{at}.tier"),
+                        text: format!("{at}.tier: {}", crate::cleanroom::invalid_tier_message()),
+                        example: Some("2"),
+                    })
+                }
+            }
+        }
+        Some(Value::String(raw)) => match crate::cleanroom::Tier::parse_str(raw) {
+            Ok(t) => Some(t.as_u8()),
+            Err(msg) => {
+                return Err(ItemError {
+                    field: format!("{at}.tier"),
+                    text: format!("{at}.tier: {msg}"),
+                    example: Some("2"),
+                })
+            }
+        },
+        Some(value) => return Err(wrong("tier", "an integer (1-4)", "2", value)),
+    };
+    let immutable = match get("immutable") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(value) => return Err(wrong("immutable", "true or false", "true", value)),
+    };
     Ok(NewNote {
         id: text("id")?,
         kind: text("kind")?,
@@ -126,5 +163,7 @@ fn note_from_json(index: usize, item: &Value) -> Result<NewNote, ItemError> {
         tags,
         supersedes: optional("supersedes")?,
         amends: optional("amends")?,
+        tier,
+        immutable,
     })
 }

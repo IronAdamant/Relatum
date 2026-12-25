@@ -24,7 +24,7 @@ fn tail(cmd: Option<&str>) -> &'static str {
         Some("ls") => include_str!("help/ls.txt"),
         Some("get") => include_str!("help/get.txt"),
         Some("supersede") => include_str!("help/supersede.txt"),
-        Some("check") => include_str!("help/check.txt"),
+        Some("check") | Some("lint") => include_str!("help/check.txt"),
         Some("mcp") => include_str!("help/mcp.txt"),
         Some("append") => include_str!("help/append.txt"),
         Some("edit") => include_str!("help/edit.txt"),
@@ -87,7 +87,7 @@ fn parts(cmd: Option<&str>) -> (&'static [&'static str], &'static [&'static str]
         // recorded help and errors print them); added options are listed
         // under "options:".
         Some("get") => (&["[-h]"], &["ids", "[ids ...]"]),
-        Some("check") => (&["[-h]"], &[]),
+        Some("check") | Some("lint") => (&["[-h]"], &[]),
         Some("ready") => (&["[-h]", "[--json]"], &[]),
         Some("append") => (&["[-h]", "--heading", "HEADING", "[--body BODY]"], &["id"]),
         Some("edit") => (

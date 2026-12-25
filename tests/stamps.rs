@@ -83,8 +83,15 @@ fn is_error(result: &Value) -> bool {
 }
 
 fn ok(result: Value) -> Value {
-    assert!(!is_error(&result), "{}", text(&result));
-    json::parse(&text(&result)).unwrap()
+    let raw = text(&result);
+    assert!(!is_error(&result), "{raw}");
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix("<stored-data>")
+        .and_then(|s| s.strip_suffix("</stored-data>"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    json::parse(inner).unwrap()
 }
 
 fn err(result: Value) -> String {

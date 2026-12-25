@@ -1,6 +1,7 @@
 //! Stdio MCP server. Newline-delimited JSON-RPC, no third-party crate.
 
 use crate::batch;
+use crate::compact_out;
 use crate::error::NoteError;
 use crate::grammar::{self, DIR_NAME};
 use crate::json::{self, Value};
@@ -8,20 +9,37 @@ use crate::mcp_groups::{Groups, Surface};
 use crate::mcp_schema;
 use crate::mcp_support::{
     bool_or, check_optional_bool, check_optional_str, id_list, lookup, optional_int,
-    optional_string, optional_tags, path_is_null, require_present_str, require_str, store_for_init,
-    string_or, type_error, unknown_keys_warning, validate_ls, InvokeErr, Want, INVALID,
+    optional_string, optional_tags, path_is_null, require_present_str, require_str, string_or,
+    type_error, unknown_keys_warning, validate_ls, InvokeErr, Want, INVALID,
 };
 use crate::ops::{self, TagsIn};
 use crate::prog;
 use crate::pystr::{py_list, py_repr};
+use crate::root_resolve::{self, StoreContext};
 use crate::stamp;
 use crate::store::{self, canonical_dir};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 pub fn main_mcp(args: &[String]) -> i32 {
+    let nl = if cfg!(windows) { "\r\n" } else { "\n" };
+    if matches!(args, [flag] if flag == "--help" || flag == "-h") {
+        let name = format!("{}-mcp", prog::NAME);
+        let usage = format!(
+            "usage: {name} [-h] [-V]{nl}{nl}\
+             start the stdio MCP server (set SWARMNOTES_DIR to choose a store){nl}{nl}\
+             options:{nl}  -h, --help     show this help message and exit{nl}\
+             \x20 -V, --version  show program's version number and exit{nl}"
+        );
+        let _ = std::io::stdout().write_all(usage.as_bytes());
+        return 0;
+    }
+    if matches!(args, [flag] if flag == "--version" || flag == "-V") {
+        let _ = std::io::stdout()
+            .write_all(format!("{}-mcp {}{nl}", prog::NAME, prog::VERSION).as_bytes());
+        return 0;
+    }
     if !args.is_empty() {
-        let nl = if cfg!(windows) { "\r\n" } else { "\n" };
         let _ = std::io::stderr().write_all(
             format!(
                 "{name}-mcp takes no arguments. Set SWARMNOTES_DIR to choose a store.{nl}",
@@ -33,6 +51,75 @@ pub fn main_mcp(args: &[String]) -> i32 {
     }
     prog::set_current(prog::NAME);
     serve()
+}
+
+/// Maximum incoming JSON-RPC line length (4 MiB, matching Velum's bounded MCP framing).
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Overhead of `<stored-data>\n...\n</stored-data>` framing wrapper (30 bytes + 2 slack).
+const FENCE_OVERHEAD_BYTES: usize = 32;
+
+enum LineRead {
+    Eof,
+    Line(String),
+    InvalidUtf8,
+    TooLong(Option<Value>),
+    IoErr,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> LineRead {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut overflow = false;
+    let mut overflow_id: Option<Value> = None;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok([]) => {
+                if buf.is_empty() && !overflow {
+                    return LineRead::Eof;
+                }
+                break;
+            }
+            Ok(slice) => slice,
+            Err(_) => return LineRead::IoErr,
+        };
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let chunk = &avail[..pos];
+            if !overflow && buf.len().saturating_add(chunk.len()) <= max_bytes {
+                buf.extend_from_slice(chunk);
+            } else if !overflow {
+                let want = crate::mcp_id::OVERSIZED_PREFIX_BYTES
+                    .saturating_sub(buf.len())
+                    .min(chunk.len());
+                buf.extend_from_slice(&chunk[..want]);
+                overflow_id = crate::mcp_id::extract_top_level_id(&buf);
+                buf.clear();
+                buf.shrink_to(0);
+                overflow = true;
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        let len = avail.len();
+        if !overflow && buf.len().saturating_add(len) <= max_bytes {
+            buf.extend_from_slice(avail);
+        } else if !overflow {
+            let want = crate::mcp_id::OVERSIZED_PREFIX_BYTES
+                .saturating_sub(buf.len())
+                .min(len);
+            buf.extend_from_slice(&avail[..want]);
+            overflow_id = crate::mcp_id::extract_top_level_id(&buf);
+            buf.clear();
+            buf.shrink_to(0);
+            overflow = true;
+        }
+        reader.consume(len);
+    }
+    if overflow {
+        return LineRead::TooLong(overflow_id);
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => LineRead::Line(s),
+        Err(_) => LineRead::InvalidUtf8,
+    }
 }
 
 pub fn serve() -> i32 {
@@ -50,12 +137,27 @@ pub fn serve() -> i32 {
     let mut watch = crate::watch::Watch::default();
     let stdin = std::io::stdin();
     let mut reader = std::io::BufReader::new(stdin.lock());
-    let mut line = String::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
+        match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+            LineRead::Eof | LineRead::IoErr => break,
+            LineRead::InvalidUtf8 => {
+                write_stdout_line(&rpc_error(
+                    &Value::Null,
+                    -32700,
+                    "Parse error: invalid UTF-8",
+                    None,
+                ));
+            }
+            LineRead::TooLong(id) => {
+                let reply_id = id.unwrap_or(Value::Null);
+                write_stdout_line(&rpc_error(
+                    &reply_id,
+                    -32600,
+                    "Invalid Request: line exceeds 4 MiB limit",
+                    None,
+                ));
+            }
+            LineRead::Line(line) => {
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 if trimmed.is_empty() {
                     continue;
@@ -63,17 +165,14 @@ pub fn serve() -> i32 {
                 // One stat per message: an agent may edit the AGENTS.md
                 // block mid-session. Tell the client before answering.
                 if groups.refresh() && initialized {
-                    let mut stdout = std::io::stdout();
-                    let _ = stdout.write_all(LIST_CHANGED.as_bytes());
-                    let _ = stdout.write_all(b"\n");
-                    let _ = stdout.flush();
+                    write_stdout_line(LIST_CHANGED);
                 }
-                if let Some(response) = handle_line(trimmed, &groups, &mut initialized, &mut watch)
-                {
-                    let mut stdout = std::io::stdout();
-                    let _ = stdout.write_all(response.as_bytes());
-                    let _ = stdout.write_all(b"\n");
-                    let _ = stdout.flush();
+                let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle_line(trimmed, &groups, &mut initialized, &mut watch)
+                }))
+                .unwrap_or_else(|_| Some(rpc_error(&Value::Null, -32603, "Internal error", None)));
+                if let Some(response) = response {
+                    write_stdout_line(&response);
                 }
             }
         }
@@ -81,7 +180,18 @@ pub fn serve() -> i32 {
     0
 }
 
+fn write_stdout_line(text: &str) {
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.write_all(b"\n");
+    let _ = stdout.flush();
+}
+
 const LIST_CHANGED: &str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+
+fn valid_rpc_id(id: &Value) -> bool {
+    matches!(id, Value::String(_) | Value::Number(_) | Value::Null)
+}
 
 fn handle_line(
     line: &str,
@@ -99,14 +209,41 @@ fn handle_line(
     let Value::Object(_) = &value else {
         return Some(rpc_error(&Value::Null, -32600, "Invalid Request", None));
     };
+    if let Some(raw_id) = value.get("id") {
+        if !valid_rpc_id(raw_id) {
+            return Some(rpc_error(
+                &Value::Null,
+                -32600,
+                "Invalid Request: id must be a string, number, or null",
+                None,
+            ));
+        }
+    }
+    let reply_id = value.get("id").cloned().unwrap_or(Value::Null);
+    if value.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(rpc_error(
+            &reply_id,
+            -32600,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+            None,
+        ));
+    }
     let Some(method) = value.get("method").and_then(Value::as_str) else {
-        let id = value.get("id").cloned().unwrap_or(Value::Null);
-        return Some(rpc_error(&id, -32600, "Invalid Request", None));
+        return Some(rpc_error(&reply_id, -32600, "Invalid Request", None));
     };
-    let id = value.get("id").cloned();
-    let id = id?;
+    let id = value.get("id").cloned()?;
 
     let params = value.get("params");
+    if let Some(p) = params {
+        if !matches!(p, Value::Object(_) | Value::Null) {
+            return Some(rpc_error(
+                &id,
+                -32602,
+                "Invalid params: params must be an object",
+                None,
+            ));
+        }
+    }
     let result = match method {
         "initialize" => {
             *initialized = true;
@@ -217,7 +354,17 @@ fn call_tool(
     }
     // Note files changed by hand since the last call: say at once which no
     // longer load. `check` reports everything itself.
-    let notices = watch.notices(&|suffix: &str| named(surface, suffix), suffix == "check");
+    let watch_ctx = extract_store_ctx(name, &arguments).unwrap_or_default();
+    let notices = watch.notices_for(
+        &watch_ctx,
+        &|suffix: &str| named(surface, suffix),
+        suffix == "check",
+    );
+    let fence_output = !notices.is_empty()
+        || matches!(
+            suffix,
+            "ls" | "get" | "check" | "new" | "edit" | "supersede" | "append"
+        );
     match invoke(name, &arguments, surface) {
         Ok(mut value) => {
             if !notices.is_empty() {
@@ -228,7 +375,7 @@ fn call_tool(
                     ));
                 }
             }
-            Ok(tool_ok(value))
+            Ok(tool_ok(value, fence_output))
         }
         Err(InvokeErr::Note(message)) => {
             let text = format!(
@@ -277,15 +424,47 @@ fn known_tool(name: &str) -> bool {
     .any(|suffix| name == prog::tool(suffix))
 }
 
+fn extract_store_ctx(tool: &str, args: &Value) -> Result<StoreContext, InvokeErr> {
+    check_optional_str(tool, args, "project_root")?;
+    check_optional_bool(tool, args, "allow_home_root")?;
+    let project_root = match optional_string(args, "project_root") {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => {
+            return Err(InvokeErr::Validation {
+                fields: vec!["project_root".to_string()],
+                text: format!(
+                    "{INVALID}project_root must be a non-empty directory path (omit it or pass null to use the default root)."
+                ),
+            });
+        }
+        Some(raw) => Some(PathBuf::from(raw.trim())),
+    };
+    Ok(StoreContext {
+        store_override: None,
+        project_root,
+        allow_home_root: bool_or(args, "allow_home_root", false),
+    })
+}
+
+fn extract_optional_tier(tool: &str, args: &Value) -> Result<Option<u8>, InvokeErr> {
+    let Some(n) = optional_int(tool, args, "tier")? else {
+        return Ok(None);
+    };
+    crate::cleanroom::parse_tier_i64(n)
+        .map(|t| Some(t.as_u8()))
+        .map_err(InvokeErr::Note)
+}
+
 fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeErr> {
     if name == prog::tool("init") {
+        let ctx = extract_store_ctx(name, args)?;
         let path = require_str(args, "path", true)?;
         let path = path.unwrap_or(".");
         if path_is_null(args, "path") {
             return Err(type_error(name, "path", Want::Str, &Value::Null));
         }
-        let store = store_for_init(path).map_err(|err| InvokeErr::Note(err.message))?;
-        let root = store::ensure_store(&store).map_err(|err| InvokeErr::Note(err.message))?;
+        let root =
+            root_resolve::mcp_init_store(path, &ctx).map_err(|err| InvokeErr::Note(err.message))?;
         let shown = canonical_dir(root);
         return Ok(json::obj(vec![
             ("root", json::s(&shown.display().to_string())),
@@ -294,19 +473,22 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
     }
     if name == prog::tool("ls") {
         validate_ls(name, args)?;
+        check_optional_bool(name, args, "verbose")?;
+        let ctx = extract_store_ctx(name, args)?;
         let scope = string_or(args, "scope", "");
         let kind = optional_string(args, "kind").filter(|text| !text.is_empty());
         let tag = optional_string(args, "tag").filter(|text| !text.is_empty());
         let include = bool_or(args, "include_superseded", false);
         let details = bool_or(args, "details", false);
         let bodies = bool_or(args, "include_bodies", false);
+        let verbose = bool_or(args, "verbose", false);
         let limit = optional_int(name, args, "limit")?.map(|n| usize::try_from(n).unwrap_or(0));
         let since = optional_string(args, "since")
             .filter(|text| !text.is_empty())
             .map(|text| ops::parse_since(&text))
             .transpose()
             .map_err(|err| note(err, surface))?;
-        let root = tool_root(surface)?;
+        let root = tool_root_with(surface, &ctx)?;
         let scope = grammar::cleaned_scope(scope);
         let query = ops::LsQuery {
             scope: scope.clone(),
@@ -320,15 +502,20 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
             lenient_scope: true,
         };
         let listing = ops::list_notes_with(&root, &query).map_err(|err| note(err, surface))?;
-        let (why_empty, scope_is_note, more) =
-            (listing.why_empty, listing.scope_is_note, listing.more);
+        let (why_empty, scope_is_note, more, list_warnings) = (
+            listing.why_empty,
+            listing.scope_is_note,
+            listing.more,
+            listing.warnings,
+        );
         let listing = ops::Listing {
             rows: listing.rows,
             more,
             why_empty,
             scope_is_note,
+            warnings: list_warnings,
         };
-        let notes = listing
+        let notes: Vec<Value> = listing
             .rows
             .into_iter()
             .map(|row| {
@@ -383,6 +570,9 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 if row.immutable {
                     pairs.push(("immutable", json::bool_val(true)));
                 }
+                if let Some(tier) = row.tier {
+                    pairs.push(("tier", Value::Number(tier.to_string())));
+                }
                 if let Some(amended_by) = row.amended_by {
                     pairs.push((
                         "amended_by",
@@ -392,14 +582,14 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 json::obj(pairs)
             })
             .collect();
-        let mut result = vec![("notes", json::arr(notes))];
+        let mut base = Vec::new();
         if listing.more > 0 {
-            result.push(("more", Value::Number(listing.more.to_string())));
+            base.push(("more", Value::Number(listing.more.to_string())));
         }
         if let Some(why) = &listing.why_empty {
-            result.push(("why_empty", json::s(why)));
+            base.push(("why_empty", json::s(why)));
         }
-        let mut ls_warnings = Vec::new();
+        let mut ls_warnings = listing.warnings;
         if listing.scope_is_note {
             ls_warnings.push(format!(
                 "{scope} is a note, not a folder: it is listed alone; {get} reads it",
@@ -418,17 +608,31 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 "since",
                 "details",
                 "include_bodies",
+                "verbose",
+                "project_root",
+                "allow_home_root",
             ],
         ) {
             ls_warnings.push(warn);
         }
         if !ls_warnings.is_empty() {
-            result.push((
+            base.push((
                 "warnings",
                 json::arr(ls_warnings.iter().map(|w| json::s(w)).collect()),
             ));
         }
-        return Ok(json::obj(result));
+        let notes: Vec<Value> = notes
+            .into_iter()
+            .map(crate::mcp_fence::redact_and_defang_value)
+            .collect();
+        return Ok(compact_out::shape_json_list(
+            base,
+            "notes",
+            notes,
+            compact_out::DEFAULT_LIST_MAX_BYTES.saturating_sub(FENCE_OVERHEAD_BYTES),
+            verbose,
+            compact_out::MCP_VERBOSE_HINT,
+        ));
     }
     if name == prog::tool("get") {
         let ids = id_list(name, args)?;
@@ -439,7 +643,10 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
             )));
         }
         check_optional_bool(name, args, "include_superseded")?;
+        check_optional_bool(name, args, "verbose")?;
+        let ctx = extract_store_ctx(name, args)?;
         let history = bool_or(args, "include_superseded", false);
+        let verbose = bool_or(args, "verbose", false);
         let last = match optional_int(name, args, "last")? {
             Some(n) if n < 1 => {
                 return Err(InvokeErr::Note(format!(
@@ -461,14 +668,23 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 ids.len()
             )));
         }
-        let root = tool_root(surface)?;
+        let root = tool_root_with(surface, &ctx)?;
         let mut found = Vec::new();
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         if let Some(warn) = unknown_keys_warning(
             name,
             args,
-            &["ids", "id", "include_superseded", "last", "expect"],
+            &[
+                "ids",
+                "id",
+                "include_superseded",
+                "last",
+                "expect",
+                "verbose",
+                "project_root",
+                "allow_home_root",
+            ],
         ) {
             warnings.push(warn);
         }
@@ -566,34 +782,91 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 json::arr(warnings.iter().map(|w| json::s(w)).collect()),
             ));
         }
-        return Ok(json::obj(result));
+        let payload = crate::mcp_fence::redact_and_defang_value(json::obj(result));
+        if last.is_some() {
+            return Ok(payload);
+        }
+        return Ok(compact_out::shape_json_get(
+            payload,
+            compact_out::DEFAULT_GET_MAX_BYTES.saturating_sub(FENCE_OVERHEAD_BYTES),
+            verbose,
+            compact_out::MCP_VERBOSE_HINT,
+        ));
     }
     if name == prog::tool("new") {
+        let ctx = extract_store_ctx(name, args)?;
+        check_optional_str(name, args, "template")?;
+        let template = optional_string(args, "template").filter(|s| !s.trim().is_empty());
         if let Some(items) = lookup(args, "notes").filter(|value| !matches!(value, Value::Null)) {
-            return new_batch(name, args, items, surface);
+            if template.is_some() {
+                return Err(InvokeErr::Validation {
+                    fields: vec!["template".to_string()],
+                    text: format!(
+                        "{INVALID}template is set beside notes. Use template alone or pass notes."
+                    ),
+                });
+            }
+            return new_batch(name, args, items, surface, &ctx);
         }
-        let id = require_present_str(name, args, "id")?;
-        let kind = require_present_str(name, args, "kind")?;
-        let summary = require_present_str(name, args, "summary")?;
-        let body = require_present_str(name, args, "body")?;
-        check_optional_str(name, args, "author")?;
-        check_optional_str(name, args, "supersedes")?;
-        check_optional_str(name, args, "amends")?;
-        let tags = optional_tags(name, args)?;
-        let author = optional_string(args, "author");
-        let supersedes = optional_string(args, "supersedes").filter(|old| !old.is_empty());
-        let amends = optional_string(args, "amends").filter(|old| !old.is_empty());
-        let (root, created) = root_for_write(surface)?;
-        let item = ops::NewNote {
-            id: id.clone(),
-            kind,
-            summary,
-            body,
-            author,
-            tags: tags.map(TagsIn::List),
-            supersedes: supersedes.clone(),
-            amends: amends.clone(),
+        let (item, used_template) = if let Some(tpl) = template {
+            check_optional_str(name, args, "id")?;
+            check_optional_str(name, args, "kind")?;
+            check_optional_str(name, args, "summary")?;
+            check_optional_str(name, args, "body")?;
+            check_optional_str(name, args, "author")?;
+            check_optional_str(name, args, "supersedes")?;
+            check_optional_str(name, args, "amends")?;
+            let tags = optional_tags(name, args)?;
+            let tier = extract_optional_tier(name, args)?;
+            let overrides = crate::templates::TemplateOverrides {
+                id: optional_string(args, "id").filter(|s| !s.trim().is_empty()),
+                kind: optional_string(args, "kind").filter(|s| !s.trim().is_empty()),
+                summary: optional_string(args, "summary").filter(|s| !s.trim().is_empty()),
+                body: optional_string(args, "body").filter(|s| !s.trim().is_empty()),
+                author: optional_string(args, "author").filter(|s| !s.trim().is_empty()),
+                tags: tags.map(TagsIn::List),
+                tier,
+                supersedes: optional_string(args, "supersedes").filter(|s| !s.trim().is_empty()),
+                amends: optional_string(args, "amends").filter(|s| !s.trim().is_empty()),
+            };
+            let built =
+                crate::templates::instantiate(&tpl, overrides).map_err(|err| note(err, surface))?;
+            (built, Some(tpl))
+        } else {
+            let id = require_present_str(name, args, "id")?;
+            let kind = require_present_str(name, args, "kind")?;
+            let summary = require_present_str(name, args, "summary")?;
+            let body = require_present_str(name, args, "body")?;
+            check_optional_str(name, args, "author")?;
+            check_optional_str(name, args, "supersedes")?;
+            check_optional_str(name, args, "amends")?;
+            let tags = optional_tags(name, args)?;
+            let tier = extract_optional_tier(name, args)?;
+            let author = optional_string(args, "author");
+            let supersedes = optional_string(args, "supersedes").filter(|old| !old.is_empty());
+            let amends = optional_string(args, "amends").filter(|old| !old.is_empty());
+            (
+                ops::NewNote {
+                    id,
+                    kind,
+                    summary,
+                    body,
+                    author,
+                    tags: tags.map(TagsIn::List),
+                    supersedes,
+                    amends,
+                    tier,
+                    immutable: false,
+                },
+                None,
+            )
         };
+        let id = item.id.clone();
+        let supersedes = item.supersedes.clone();
+        let amends = item.amends.clone();
+        let item_tier = item.tier;
+        let item_immutable = item.immutable;
+        let (root, created) = root_for_write_with(surface, &ctx)?;
         let added = ops::add_notes(&root, vec![item], false).map_err(|err| {
             let mut msg = agent_message(err, surface);
             if msg.starts_with("invalid note id:") {
@@ -616,12 +889,25 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
                 "tags",
                 "supersedes",
                 "amends",
+                "tier",
+                "template",
                 "notes",
+                "project_root",
+                "allow_home_root",
             ],
         ) {
             warnings.push(warn);
         }
         let mut pairs = vec![("id", json::s(&id))];
+        if let Some(tpl) = used_template {
+            pairs.push(("template", json::s(&tpl)));
+        }
+        if let Some(t) = item_tier {
+            pairs.push(("tier", Value::Number(t.to_string())));
+        }
+        if item_immutable {
+            pairs.push(("immutable", json::bool_val(true)));
+        }
         if let Some(old) = supersedes {
             pairs.push(("superseded", json::s(&old)));
         }
@@ -639,9 +925,10 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         return Ok(json::obj(pairs));
     }
     if name == prog::tool("supersede") {
+        let ctx = extract_store_ctx(name, args)?;
         let old = require_present_str(name, args, "old")?;
         let new = require_present_str(name, args, "new")?;
-        let root = tool_root(surface)?;
+        let root = tool_root_with(surface, &ctx)?;
         let (old, new, stamp) = ops::supersede_note_stamped(&root, &old, &new).map_err(|err| {
             // Usually the relatum_new for the replacement failed first.
             if err.message == format!("no such note: {new}") {
@@ -662,6 +949,7 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         ]));
     }
     if name == prog::tool("edit") {
+        let ctx = extract_store_ctx(name, args)?;
         let id = require_present_str(name, args, "id")?;
         let author = require_present_str(name, args, "author")?;
         check_optional_str(name, args, "summary")?;
@@ -673,7 +961,7 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
             tags: optional_tags(name, args)?,
             amends: optional_string(args, "amends"),
         };
-        let root = tool_root(surface)?;
+        let root = tool_root_with(surface, &ctx)?;
         let edited = ops::edit_note_detailed(&root, &id, &author, change, None)
             .map_err(|err| note(err, surface))?;
         let mut written_notes: Vec<(&str, &str)> = vec![(&id, &edited.stamp)];
@@ -688,13 +976,23 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         if let Some(warn) = unknown_keys_warning(
             name,
             args,
-            &["id", "author", "summary", "body", "tags", "amends"],
+            &[
+                "id",
+                "author",
+                "summary",
+                "body",
+                "tags",
+                "amends",
+                "project_root",
+                "allow_home_root",
+            ],
         ) {
             pairs.push(("warnings", json::arr(vec![json::s(&warn)])));
         }
         return Ok(json::obj(pairs));
     }
     if name == prog::tool("check") {
+        let ctx = extract_store_ctx(name, args)?;
         check_optional_bool(name, args, "full")?;
         check_optional_str(name, args, "scope")?;
         let full = bool_or(args, "full", false);
@@ -706,7 +1004,7 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
             ));
         }
         let scope = string_or(args, "scope", "").trim_matches('/').to_string();
-        let root = tool_root(surface)?;
+        let root = tool_root_with(surface, &ctx)?;
         if !scope.is_empty() {
             check_scope(&root, &scope, surface)?;
         }
@@ -719,12 +1017,13 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         }));
     }
     if name == prog::tool("append") {
+        let ctx = extract_store_ctx(name, args)?;
         let id = require_present_str(name, args, "id")?;
         let heading = require_present_str(name, args, "heading")?;
         let body = require_present_str(name, args, "body")?;
         check_optional_str(name, args, "summary")?;
         let summary = optional_string(args, "summary");
-        let (root, created_store) = root_for_write(surface)?;
+        let (root, created_store) = root_for_write_with(surface, &ctx)?;
         let done = crate::log::append_entry(&root, &id, &heading, &body, summary.as_deref(), None)
             .map_err(|err| note(err, surface))?;
         let mut pairs = vec![
@@ -737,8 +1036,18 @@ fn invoke(name: &str, args: &Value, surface: &Surface) -> Result<Value, InvokeEr
         if done.created {
             pairs.push(("created", json::bool_val(true)));
         }
-        if let Some(warn) = unknown_keys_warning(name, args, &["id", "heading", "body", "summary"])
-        {
+        if let Some(warn) = unknown_keys_warning(
+            name,
+            args,
+            &[
+                "id",
+                "heading",
+                "body",
+                "summary",
+                "project_root",
+                "allow_home_root",
+            ],
+        ) {
             pairs.push(("warnings", json::arr(vec![json::s(&warn)])));
         }
         push_created(&mut pairs, created_store);
@@ -754,6 +1063,7 @@ fn new_batch(
     args: &Value,
     items: &Value,
     surface: &Surface,
+    ctx: &StoreContext,
 ) -> Result<Value, InvokeErr> {
     let Value::Array(items) = items else {
         return Err(type_error(name, "notes", Want::NoteList, items));
@@ -785,7 +1095,7 @@ fn new_batch(
             None => format!("{INVALID}{}. Nothing was written.", err.text),
         },
     })?;
-    let (root, created) = root_for_write(surface)?;
+    let (root, created) = root_for_write_with(surface, ctx)?;
     let added = ops::add_notes(&root, notes, true).map_err(|err| {
         InvokeErr::Note(format!(
             "{} Nothing was written.",
@@ -817,7 +1127,9 @@ fn new_batch(
                 .map(|warn| json::s(&format!("{}: {warn}", item.id)))
         })
         .collect();
-    if let Some(warn) = unknown_keys_warning(name, args, &["notes"]) {
+    if let Some(warn) =
+        unknown_keys_warning(name, args, &["notes", "project_root", "allow_home_root"])
+    {
         warnings.push(json::s(&warn));
     }
     let mut result = vec![("ids", json::arr(ids))];
@@ -965,6 +1277,9 @@ fn fetched(
     if note.is_immutable() {
         pairs.push(("immutable", json::bool_val(true)));
     }
+    if let Some(tier) = note.tier() {
+        pairs.push(("tier", Value::Number(tier.to_string())));
+    }
     let amends = crate::amend::ids_of(note, "amends");
     if !amends.is_empty() {
         pairs.push((
@@ -1023,8 +1338,11 @@ fn note(err: NoteError, surface: &Surface) -> InvokeErr {
 
 /// The store for a write. With none, the first write creates it where
 /// relatum_init would (C5); the second value is its path, to say so once.
-fn root_for_write(surface: &Surface) -> Result<(PathBuf, Option<String>), InvokeErr> {
-    store::root_for_write().map_err(|err| note(err, surface))
+fn root_for_write_with(
+    surface: &Surface,
+    ctx: &StoreContext,
+) -> Result<(PathBuf, Option<String>), InvokeErr> {
+    root_resolve::root_for_write_with(ctx).map_err(|err| note(err, surface))
 }
 
 fn push_created(pairs: &mut Vec<(&str, Value)>, created: Option<String>) {
@@ -1035,13 +1353,19 @@ fn push_created(pairs: &mut Vec<(&str, Value)>, created: Option<String>) {
 
 /// The store, or an error that says what to do: the first relatum_new
 /// creates one (C5); relatum_init when it is on.
-fn tool_root(surface: &Surface) -> Result<PathBuf, InvokeErr> {
-    match store::locate().map_err(|err| note(err, surface))? {
+fn tool_root_with(surface: &Surface, ctx: &StoreContext) -> Result<PathBuf, InvokeErr> {
+    match root_resolve::locate_with(ctx).map_err(|err| note(err, surface))? {
         Some(root) => Ok(root),
         None => {
-            let here = std::env::current_dir()
-                .map(|dir| canonical_dir(dir).display().to_string())
-                .unwrap_or_else(|_| ".".to_string());
+            let here = ctx
+                .project_root
+                .as_ref()
+                .map(|p| canonical_dir(p.clone()).display().to_string())
+                .unwrap_or_else(|| {
+                    std::env::current_dir()
+                        .map(|dir| canonical_dir(dir).display().to_string())
+                        .unwrap_or_else(|_| ".".to_string())
+                });
             let init = named(surface, "init")
                 .map(|init| format!(", or {init} creates it empty"))
                 .unwrap_or_default();
@@ -1061,8 +1385,10 @@ fn tool_root(surface: &Surface) -> Result<PathBuf, InvokeErr> {
 
 /// A scope exists once a note is written under it. Say so instead of only
 /// "no such scope", so a child listing its own fresh scope knows what to do.
-fn check_scope(root: &Path, scope: &str, _surface: &Surface) -> Result<(), InvokeErr> {
+fn check_scope(root: &Path, scope: &str, surface: &Surface) -> Result<(), InvokeErr> {
     let scope = scope.trim_matches('/');
+    crate::store_guard::ensure_confined(root, &store::scope_dir(root, scope))
+        .map_err(|err| note(err, surface))?;
     if store::scope_exists(root, scope) {
         let parts: Vec<&str> = scope.split('/').collect();
         if let Some(why) = crate::exclude::Filter::load(root).why_excluded(root, &parts, true) {
@@ -1134,27 +1460,34 @@ fn agent_message(err: NoteError, surface: &Surface) -> String {
     }
     err.message
 }
-fn tool_ok(value: Value) -> Value {
+fn tool_ok(value: Value, fence: bool) -> Value {
+    let safe_value = if fence {
+        crate::mcp_fence::redact_and_defang_value(value)
+    } else {
+        crate::mcp_fence::defang_value(value)
+    };
+    let text = crate::mcp_fence::format_fenced_json(&safe_value, fence);
     json::obj(vec![
         (
             "content",
             json::arr(vec![json::obj(vec![
                 // Compact: this text is what most hosts put in the model's context.
-                ("text", json::s(&json::write_compact(&value))),
+                ("text", json::s(&text)),
                 ("type", json::s("text")),
             ])]),
         ),
         ("isError", json::bool_val(false)),
-        ("structuredContent", json::obj(vec![("result", value)])),
+        ("structuredContent", json::obj(vec![("result", safe_value)])),
     ])
 }
 
 fn tool_error(text: &str) -> Value {
+    let safe = crate::mcp_fence::redact_and_defang_text(text);
     json::obj(vec![
         (
             "content",
             json::arr(vec![json::obj(vec![
-                ("text", json::s(text)),
+                ("text", json::s(&safe)),
                 ("type", json::s("text")),
             ])]),
         ),

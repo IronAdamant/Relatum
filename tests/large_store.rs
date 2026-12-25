@@ -63,8 +63,16 @@ fn a_bad_note_in_a_large_store_fails_the_same_way() {
     let root = store_with_notes("bad");
     fs::write(root.join("b3").join("n999.md"), b"\xff\xfe not utf-8").unwrap();
     fs::write(root.join("b5").join("n998.md"), b"\xff\xfe not utf-8").unwrap();
-    let err = ops::list_notes(&root, "", None, None, false).unwrap_err();
-    assert_eq!(err.message, "not valid utf-8");
+    let listing = ops::list_notes_with(&root, &ops::LsQuery::default()).unwrap();
+    let ids: Vec<String> = listing.rows.iter().map(|row| row.id.clone()).collect();
+    assert_eq!(ids, expected_ids());
+    assert_eq!(
+        listing.warnings,
+        vec![
+            "skipped unreadable note b3/n999: not valid utf-8".to_string(),
+            "skipped unreadable note b5/n998: not valid utf-8".to_string(),
+        ]
+    );
     let (errors, _) = ops::check(&root).unwrap();
     assert_eq!(
         errors,

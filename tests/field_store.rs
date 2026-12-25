@@ -681,10 +681,10 @@ fn the_first_note_creates_the_store_and_says_so_once() {
 #[test]
 fn ready_says_missing_ready_or_damaged_in_one_line() {
     let dir = scratch("ready");
-    let read = |env: &[(&str, &str)]| -> Value {
+    let read = |env: &[(&str, &str)], want_code: i32| -> Value {
         let started = std::time::Instant::now();
         let (code, out, err) = cli(&dir, &["ready", "--json"], env);
-        assert_eq!(code, 0, "{err}");
+        assert_eq!(code, want_code, "{err}");
         assert!(started.elapsed().as_secs() < 5);
         assert_eq!(out.lines().count(), 1, "{out}");
         let value = json::parse(out.trim_end()).unwrap();
@@ -697,24 +697,29 @@ fn ready_says_missing_ready_or_damaged_in_one_line() {
         );
         value
     };
-    let missing = read(&[]);
+    let missing = read(&[], 0);
     assert_eq!(
         missing.get("state").and_then(Value::as_str),
-        Some("missing")
+        Some("unindexed")
     );
-    // Ready means a call works now with no set-up step: the first
-    // relatum_new creates the store itself.
-    assert_eq!(missing.get("ready"), Some(&Value::Bool(true)));
+    assert_eq!(
+        missing.get("health").and_then(Value::as_str),
+        Some("UNINDEXED")
+    );
+    assert_eq!(missing.get("ready"), Some(&Value::Bool(false)));
     assert!(missing
         .get("summary")
         .and_then(Value::as_str)
         .unwrap()
         .contains("the first relatum_new creates it"));
-    assert_eq!(missing.get("fix"), Some(&Value::Null));
+    assert_eq!(
+        missing.get("fix").and_then(Value::as_str),
+        Some("relatum_init")
+    );
     let store = dir.join(".swarmnotes");
     put(&store.join("a/rule.md"), &note("decision", "Rule."));
     put(&store.join("a/lane.md"), &note("log", "Lane."));
-    let ready = read(&[]);
+    let ready = read(&[], 0);
     assert_eq!(ready.get("state").and_then(Value::as_str), Some("ready"));
     assert_eq!(ready.get("ready"), Some(&Value::Bool(true)));
     assert_eq!(
@@ -723,16 +728,16 @@ fn ready_says_missing_ready_or_damaged_in_one_line() {
     );
     assert_eq!(ready.get("fix"), Some(&Value::Null));
     put(&store.join("a/hand.md"), "just text\n");
-    let damaged = read(&[]);
+    let damaged = read(&[], 1);
     assert_eq!(
         damaged.get("state").and_then(Value::as_str),
         Some("damaged")
     );
-    // The notes that load are still served.
-    assert_eq!(damaged.get("ready"), Some(&Value::Bool(true)));
+    assert_eq!(damaged.get("health").and_then(Value::as_str), Some("ERROR"));
+    assert_eq!(damaged.get("ready"), Some(&Value::Bool(false)));
     // With lint off, fix never names relatum_check.
     assert_eq!(
-        read(&[("RELATUM_DISABLE", "lint")]).get("fix"),
+        read(&[("RELATUM_DISABLE", "lint")], 1).get("fix"),
         Some(&Value::Null)
     );
     assert_eq!(
@@ -743,10 +748,14 @@ fn ready_says_missing_ready_or_damaged_in_one_line() {
         damaged.get("fix").and_then(Value::as_str),
         Some("relatum_check")
     );
-    let (_, text, _) = cli(&dir, &["ready"], &[]);
+    let (code, text, _) = cli(&dir, &["ready"], &[]);
+    assert_eq!(code, 1);
     assert_eq!(text, "1 of 3 notes do not load; first a/hand: no header (the file does not start with a --- line)\nfix: relatum_check\n");
     // Behind the harness, the fix carries the host's prefix.
-    let prefixed = read(&[("MEM_HARNESS", "1"), ("MEM_HARNESS_TOOL_PREFIX", "mh_")]);
+    let prefixed = read(
+        &[("MEM_HARNESS", "1"), ("MEM_HARNESS_TOOL_PREFIX", "mh_")],
+        1,
+    );
     assert_eq!(
         prefixed.get("fix").and_then(Value::as_str),
         Some("mh_relatum_check")

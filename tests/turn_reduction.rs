@@ -79,8 +79,15 @@ fn is_error(result: &Value) -> bool {
 }
 
 fn ok(result: Value) -> Value {
-    assert!(!is_error(&result), "{}", text(&result));
-    json::parse(&text(&result)).unwrap()
+    let raw = text(&result);
+    assert!(!is_error(&result), "{raw}");
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix("<stored-data>")
+        .and_then(|s| s.strip_suffix("</stored-data>"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    json::parse(inner).unwrap()
 }
 
 /// Every file under the store, as (relative path, bytes), sorted.
@@ -519,7 +526,7 @@ fn ls_include_bodies_respects_filters_and_caps() {
     let listed = ok(call(
         &dir,
         "relatum_ls",
-        r#"{"scope":"big","include_bodies":true}"#,
+        r#"{"scope":"big","include_bodies":true,"verbose":true}"#,
     ));
     let notes = listed.get("notes").unwrap().as_array().unwrap();
     assert_eq!(notes.len(), 12);
@@ -638,7 +645,7 @@ fn cli_supersedes_batch_and_bodies() {
         .0,
         0
     );
-    let (_, out, _) = cli(&dir, &["ls", "l", "--bodies"], "");
+    let (_, out, _) = cli(&dir, &["ls", "l", "--bodies", "--verbose"], "");
     assert!(out.ends_with(&format!(
         "{}\n[truncated; `relatum get l/long` prints the whole note]\n",
         "z".repeat(relatum::ops::LS_BODY_MAX)

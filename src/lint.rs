@@ -314,6 +314,7 @@ fn note_issues_parsed(
         );
     }
     crate::lint_rules::check_note_fields_and_body(note, text, push);
+    crate::cleanroom::check_note_tier_and_cleanroom(root, note, text, push);
 }
 
 /// What to do about one class of problem, in an agent's words. `tool`
@@ -379,6 +380,8 @@ pub fn fix_for(class: &str, count: usize, tool: &dyn Fn(&str) -> Option<String>)
         "glossary term" => format!("{n} use retired terms banned in .glossary: replace them with the canonical term"),
         "immutable signature" => format!("{n} {has} an immutable .sig sidecar that failed verification: re-sign with a key listed in your signers file (~/.config/sigillum/allowed_signers)"),
         "ignored project signers" => "per-project allowed_signers files are no longer read: move trusted keys to ~/.config/sigillum/allowed_signers and remove the project copy".to_string(),
+        "bad tier" => format!("{n} {has} an invalid tier: set tier to 1 (Docs), 2 (Core Engineering), 3 (Languages/Infra), or 4 (Repo/Org Overlays)"),
+        "cleanroom leak" => format!("{n} in universal tiers 1-3 reference repo-specific or local paths: generalize the rule or move the note to tier: 4 (Repo/Org Overlays)"),
         _ => format!("{n}: see the examples"),
     }
 }

@@ -38,6 +38,8 @@ pub struct Row {
     pub immutable: bool,
     /// Optional amending note ids (`amended_by`) from frontmatter.
     pub amended_by: Option<Vec<String>>,
+    /// Optional validated DomainPack tier (`1..=4`) from frontmatter.
+    pub tier: Option<u8>,
 }
 
 /// `ls` with bodies returns at most this many characters of one body. The
@@ -87,6 +89,8 @@ pub struct Listing {
     pub why_empty: Option<String>,
     /// The scope named a note, not a folder: `rows` is that note alone.
     pub scope_is_note: bool,
+    /// Non-fatal warnings (e.g. skipped unreadable/non-UTF-8 note files).
+    pub warnings: Vec<String>,
 }
 
 /// `rule` (or `rules`) as a kind filter: the three kinds a brief treats as
@@ -153,6 +157,7 @@ pub fn parse_tags(tags: Option<TagsIn>) -> NoteResult<Vec<String>> {
     Ok(items)
 }
 
+#[derive(Debug)]
 pub enum TagsIn {
     Csv(String),
     List(Vec<String>),
@@ -281,6 +286,8 @@ pub fn add_note(
         tags,
         supersedes: None,
         amends: None,
+        tier: None,
+        immutable: false,
     };
     let mut added = add_notes(root, vec![item], false)?;
     Ok(added.remove(0).id)
@@ -294,6 +301,8 @@ fn prepare_note(
     body: &str,
     author: Option<&str>,
     tags: Option<TagsIn>,
+    tier: Option<u8>,
+    immutable: bool,
 ) -> NoteResult<(Note, Vec<String>)> {
     if !KINDS.contains(&kind) {
         let rule = if kind == "rule" || kind == "rules" {
@@ -331,6 +340,14 @@ fn prepare_note(
         fields.push(("author".into(), MetaVal::Str(author.to_string())));
     }
     fields.push(("updated".into(), MetaVal::Str(clock::today())));
+    if let Some(t) = tier {
+        crate::cleanroom::Tier::from_u8(t)
+            .ok_or_else(|| NoteError::new(crate::cleanroom::invalid_tier_message()))?;
+        fields.push(("tier".into(), MetaVal::Str(t.to_string())));
+    }
+    if immutable {
+        fields.push(("immutable".into(), MetaVal::Str("true".to_string())));
+    }
     let parsed = parse_tags(tags)?;
     if !parsed.is_empty() {
         fields.push(("tags".into(), MetaVal::List(parsed)));
@@ -356,6 +373,8 @@ pub struct NewNote {
     pub tags: Option<TagsIn>,
     pub supersedes: Option<String>,
     pub amends: Option<String>,
+    pub tier: Option<u8>,
+    pub immutable: bool,
 }
 
 /// What `add_notes` wrote: each new id, and any old id it superseded or amended.
@@ -413,10 +432,14 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
             &item.body,
             item.author.as_deref(),
             item.tags,
+            item.tier,
+            item.immutable,
         )
         .map_err(|err| at(index, err))?;
         let (eff_root, path) =
             store::resolve_write_path(root, &item.id).map_err(|err| at(index, err))?;
+        crate::cleanroom::validate_note_cleanroom(&eff_root, &note)
+            .map_err(|msg| at(index, NoteError::new(msg)))?;
         if let Some(why) = store::excluded_id(&eff_root, &item.id) {
             return Err(at(
                 index,
@@ -434,8 +457,8 @@ pub fn add_notes(root: &Path, notes: Vec<NewNote>, batch: bool) -> NoteResult<Ve
                 NoteError::new(format!("{} appears twice in this call", item.id)),
             ));
         }
-        if path.exists() {
-            if path.is_file() {
+        if std::fs::symlink_metadata(&path).is_ok() {
+            if crate::store_guard::is_regular_file(&path) {
                 if let Ok(existing) = meta::read_note_text(&path) {
                     if meta::parse(&existing).is_immutable() {
                         return Err(at(index, crate::sig::immutable_refusal(&item.id)));
@@ -670,11 +693,14 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
         return Err(NoteError::new("limit must be at least 1"));
     }
     let scope = query.scope.trim_matches('/');
+    if !scope.is_empty() {
+        crate::store_guard::ensure_confined(root, &store::scope_dir(root, scope))?;
+    }
     let timed = query.since.is_some() || query.details;
     let mut scope_is_note = false;
     let mut found = if !query.lenient_scope || store::scope_exists(root, scope) {
         store::walk_notes(root, scope, timed)?
-    } else if let Some(entry) = store::find_note(root, scope, timed) {
+    } else if let Some(entry) = store::try_find_note(root, scope, timed)? {
         // The scope names a note: list that note, and say so.
         scope_is_note = true;
         vec![entry]
@@ -684,6 +710,7 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
             more: 0,
             why_empty: Some(no_such_scope(root, scope)),
             scope_is_note: false,
+            warnings: Vec::new(),
         });
     };
     // How many notes each filter left, for the sentence an empty answer gives.
@@ -697,8 +724,18 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
     let paths: Vec<&Path> = found.iter().map(|note| note.path.as_path()).collect();
     let texts = meta::read_note_texts(&paths);
     let mut rows = Vec::new();
+    let mut warnings = Vec::new();
     for (entry, text) in found.iter().zip(texts) {
-        let text = text?;
+        let text = match text {
+            Ok(t) => t,
+            Err(err) => {
+                warnings.push(format!(
+                    "skipped unreadable note {}: {}",
+                    entry.id, err.message
+                ));
+                continue;
+            }
+        };
         let note = meta::parse(&text);
         let status = note.get_str("status").unwrap_or("active").to_string();
         if status == "superseded" && !query.include_superseded {
@@ -761,6 +798,7 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
                 let ids = crate::amend::ids_of(&note, "amended_by");
                 (!ids.is_empty()).then_some(ids)
             },
+            tier: note.tier(),
         });
     }
     let why_empty = rows.is_empty().then(|| {
@@ -779,6 +817,10 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
         } else if after_since == 0 {
             format!(
                 "{place} holds {in_scope} notes; none changed at or after the time given in since"
+            )
+        } else if live == 0 && !warnings.is_empty() {
+            format!(
+                "{place} holds {after_since} notes here and none could be read; run check for details"
             )
         } else if live == 0 {
             format!(
@@ -810,6 +852,7 @@ pub fn list_notes_with(root: &Path, query: &LsQuery) -> NoteResult<Listing> {
         more,
         why_empty,
         scope_is_note,
+        warnings,
     })
 }
 
@@ -1208,6 +1251,7 @@ pub fn edit_note_with_policy(
     }
     let today = clock::today();
     note.set("updated", MetaVal::Str(today.clone()));
+    crate::cleanroom::validate_note_cleanroom(&eff_root, &note).map_err(NoteError::new)?;
     let text = meta::render(&note);
     let after_stamp = stamp::of_text(&text);
     let verified = crate::sig::check_immutable_write_with(
@@ -1388,6 +1432,9 @@ pub fn format_ls(rows: &[Row]) -> String {
             }
             if let Some(route_to) = &row.route_to {
                 out.push_str(&format!("  route_to=[{}]", route_to.join(", ")));
+            }
+            if let Some(tier) = row.tier {
+                out.push_str(&format!("  tier={tier}"));
             }
         }
         out.push('\n');

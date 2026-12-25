@@ -150,7 +150,7 @@ pub fn append_entry_with_policy(
     }
     let (_, path) = store::resolve_read_path(root, note_id)?;
     let mut created = false;
-    if !path.is_file() {
+    if !crate::store_guard::is_regular_file(&path) {
         let summary = match summary.map(str::trim).filter(|text| !text.is_empty()) {
             Some(text) => crate::ops::fit_summary(text)?.summary,
             None => started_summary(heading),
@@ -221,6 +221,7 @@ pub fn append_entry_with_policy(
     note.body = text;
     let today = clock::today();
     note.set("updated", MetaVal::Str(today.clone()));
+    crate::cleanroom::validate_note_cleanroom(&eff_root, &note).map_err(NoteError::new)?;
     let text = meta::render(&note);
     let after_stamp = crate::stamp::of_text(&text);
     let verified = crate::sig::check_immutable_write_with(

@@ -2,31 +2,58 @@
 //! grammar (tests/help_text.rs records them).
 
 use crate::pystr::py_repr;
+use crate::root_resolve::StoreContext;
+use std::path::PathBuf;
 
 pub const COMMANDS: &[&str] = &["init", "new", "ls", "get", "supersede", "check"];
 /// Commands added after the six original ones.
-pub const EXTRA_COMMANDS: &[&str] = &["mcp", "append", "ready", "edit", "search"];
+pub const EXTRA_COMMANDS: &[&str] = &["mcp", "append", "ready", "edit", "search", "lint"];
+
+/// Parsed arguments for `relatum new` (boxed inside `Command` to keep enum size lean).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewArgs {
+    pub id: String,
+    pub kind: String,
+    pub summary: String,
+    pub author: Option<String>,
+    pub tags: Option<String>,
+    pub body: Option<String>,
+    /// `--supersedes OLD`: mark OLD superseded by this note, same call.
+    pub supersedes: Option<String>,
+    /// `--amends OLD`: mark OLD amended by this note, same call.
+    pub amends: Option<String>,
+    /// `--tier 1|2|3|4`: additive DomainPack tier.
+    pub tier: Option<u8>,
+    /// `--template NAME`: instantiate a built-in immutable DomainPack template.
+    pub template: Option<String>,
+    /// `--batch FILE` (`-` is stdin): a JSON array of notes, written
+    /// all or none. The other arguments are then empty.
+    pub batch: Option<String>,
+    pub ctx: StoreContext,
+}
+
+/// Parsed arguments for `relatum edit` (boxed inside `Command` to keep enum size lean).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditArgs {
+    pub id: String,
+    pub author: String,
+    pub summary: Option<String>,
+    pub body: Option<String>,
+    pub tags: Option<String>,
+    pub amends: Option<String>,
+    pub sig: Option<String>,
+    pub signers: Option<String>,
+    pub namespace: Option<String>,
+    pub ctx: StoreContext,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Init {
         path: String,
+        ctx: StoreContext,
     },
-    New {
-        id: String,
-        kind: String,
-        summary: String,
-        author: Option<String>,
-        tags: Option<String>,
-        body: Option<String>,
-        /// `--supersedes OLD`: mark OLD superseded by this note, same call.
-        supersedes: Option<String>,
-        /// `--amends OLD`: mark OLD amended by this note, same call.
-        amends: Option<String>,
-        /// `--batch FILE` (`-` is stdin): a JSON array of notes, written
-        /// all or none. The other arguments are then empty.
-        batch: Option<String>,
-    },
+    New(Box<NewArgs>),
     Ls {
         scope: String,
         kind: Option<String>,
@@ -38,6 +65,8 @@ pub enum Command {
         details: bool,
         /// `--bodies`: print each note's body too.
         bodies: bool,
+        verbose: bool,
+        ctx: StoreContext,
     },
     Get {
         ids: Vec<String>,
@@ -48,6 +77,8 @@ pub enum Command {
         expect: Option<String>,
         /// `--stamp`: print each note's stamp.
         stamp: bool,
+        verbose: bool,
+        ctx: StoreContext,
     },
     Supersede {
         old: String,
@@ -55,10 +86,12 @@ pub enum Command {
         sig: Option<String>,
         signers: Option<String>,
         namespace: Option<String>,
+        ctx: StoreContext,
     },
     Check {
         summary: bool,
         json: bool,
+        ctx: StoreContext,
     },
     /// Add a dated section to a log note.
     Append {
@@ -68,19 +101,10 @@ pub enum Command {
         sig: Option<String>,
         signers: Option<String>,
         namespace: Option<String>,
+        ctx: StoreContext,
     },
     /// Edit a live note in place (CLI parity with `relatum_edit`).
-    Edit {
-        id: String,
-        author: String,
-        summary: Option<String>,
-        body: Option<String>,
-        tags: Option<String>,
-        amends: Option<String>,
-        sig: Option<String>,
-        signers: Option<String>,
-        namespace: Option<String>,
-    },
+    Edit(Box<EditArgs>),
     /// Search notes by text across ids, summaries, tags, routing keys, and bodies.
     Search {
         query: String,
@@ -90,10 +114,13 @@ pub enum Command {
         all: bool,
         limit: Option<usize>,
         json: bool,
+        verbose: bool,
+        ctx: StoreContext,
     },
     /// One line: can the store be used (C1 readiness).
     Ready {
         json: bool,
+        ctx: StoreContext,
     },
     /// Start the stdio MCP server. Same process as the `relatum-mcp` binary.
     Mcp,
@@ -250,8 +277,10 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
 
     let mut missing = Vec::new();
     let batch = cmd == "new" && values.iter().any(|(name, _)| *name == "--batch");
+    let has_template = cmd == "new" && values.iter().any(|(name, _)| *name == "--template");
     if batch {
-        // A batch file carries every note's fields; nothing else may be given.
+        // A batch file carries every note's fields; nothing else may be given
+        // except store/root routing flags.
         let mut clash: Vec<String> = positionals
             .iter()
             .take(1)
@@ -260,7 +289,12 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
         clash.extend(
             values
                 .iter()
-                .filter(|(name, _)| *name != "--batch")
+                .filter(|(name, _)| {
+                    !matches!(
+                        *name,
+                        "--batch" | "--project-root" | "--allow-home-root" | "--store"
+                    )
+                })
                 .map(|(name, _)| (*name).to_string()),
         );
         if !clash.is_empty() {
@@ -273,7 +307,7 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
     match cmd {
         "init" => {}
         "new" => {
-            if positionals.is_empty() && !batch {
+            if positionals.is_empty() && !batch && !has_template {
                 missing.push("id".to_string());
             }
         }
@@ -301,11 +335,15 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
                 missing.push("new".to_string());
             }
         }
-        "check" | "mcp" | "ready" => {}
+        "check" | "lint" | "mcp" | "ready" => {}
         _ => {}
     }
     for flag in flags {
-        if flag.required && !batch && values.iter().all(|(name, _)| *name != flag.name) {
+        if flag.required
+            && !batch
+            && !has_template
+            && values.iter().all(|(name, _)| *name != flag.name)
+        {
             missing.push(flag.name.to_string());
         }
     }
@@ -338,15 +376,39 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
             .find(|(key, _)| *key == name)
             .map(|(_, value)| value.clone())
     };
+    let store_override = match opt("--store") {
+        None => None,
+        Some(s) if s.trim().is_empty() => {
+            return Err(ChildFail::Message(
+                "argument --store: path must not be empty".to_string(),
+            ));
+        }
+        Some(s) => Some(PathBuf::from(s.trim())),
+    };
+    let project_root = match opt("--project-root") {
+        None => None,
+        Some(s) if s.trim().is_empty() => {
+            return Err(ChildFail::Message(
+                "argument --project-root: path must not be empty".to_string(),
+            ));
+        }
+        Some(s) => Some(PathBuf::from(s.trim())),
+    };
+    let ctx = StoreContext {
+        store_override,
+        project_root,
+        allow_home_root: opt("--allow-home-root").is_some(),
+    };
     Ok(match cmd {
         "init" => Command::Init {
             path: positionals
                 .first()
                 .cloned()
                 .unwrap_or_else(|| ".".to_string()),
+            ctx,
         },
-        "new" => Command::New {
-            id: if batch {
+        "new" => Command::New(Box::new(NewArgs {
+            id: if batch || positionals.is_empty() {
                 String::new()
             } else {
                 positionals.remove(0)
@@ -358,8 +420,17 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
             body: opt("--body"),
             supersedes: opt("--supersedes"),
             amends: opt("--amends"),
+            tier: match opt("--tier") {
+                None => None,
+                Some(raw) => match crate::cleanroom::Tier::parse_str(&raw) {
+                    Ok(t) => Some(t.as_u8()),
+                    Err(msg) => return Err(ChildFail::Message(format!("argument --tier: {msg}"))),
+                },
+            },
+            template: opt("--template"),
             batch: opt("--batch"),
-        },
+            ctx,
+        })),
         "ls" => Command::Ls {
             scope: positionals.first().cloned().unwrap_or_default(),
             kind: opt("--kind"),
@@ -380,6 +451,8 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
             since: opt("--since"),
             details: opt("--details").is_some(),
             bodies: opt("--bodies").is_some(),
+            verbose: opt("--verbose").is_some(),
+            ctx,
         },
         "get" => Command::Get {
             expect: match opt("--expect") {
@@ -400,6 +473,8 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
                     }
                 },
             },
+            verbose: opt("--verbose").is_some(),
+            ctx,
         },
         "append" => Command::Append {
             id: positionals.remove(0),
@@ -408,8 +483,9 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
             sig: opt("--sig"),
             signers: opt("--signers"),
             namespace: opt("--namespace"),
+            ctx,
         },
-        "edit" => Command::Edit {
+        "edit" => Command::Edit(Box::new(EditArgs {
             id: positionals.remove(0),
             author: opt("--author").unwrap_or_default(),
             summary: opt("--summary"),
@@ -419,7 +495,8 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
             sig: opt("--sig"),
             signers: opt("--signers"),
             namespace: opt("--namespace"),
-        },
+            ctx,
+        })),
         "search" => Command::Search {
             query: positionals.join(" "),
             scope: opt("--scope").unwrap_or_default(),
@@ -439,13 +516,17 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
                 },
             },
             json: opt("--json").is_some(),
+            verbose: opt("--verbose").is_some(),
+            ctx,
         },
         "ready" => Command::Ready {
             json: opt("--json").is_some(),
+            ctx,
         },
-        "check" => Command::Check {
+        "check" | "lint" => Command::Check {
             summary: opt("--summary").is_some(),
             json: opt("--json").is_some(),
+            ctx,
         },
         "supersede" => Command::Supersede {
             old: positionals.remove(0),
@@ -453,13 +534,34 @@ fn parse_child(cmd: &str, args: &[String]) -> Result<Command, ChildFail> {
             sig: opt("--sig"),
             signers: opt("--signers"),
             namespace: opt("--namespace"),
+            ctx,
         },
         _ => Command::Mcp,
     })
 }
 
+fn root_flags() -> Vec<Flag> {
+    vec![
+        Flag {
+            name: "--project-root",
+            takes: true,
+            required: false,
+        },
+        Flag {
+            name: "--allow-home-root",
+            takes: false,
+            required: false,
+        },
+        Flag {
+            name: "--store",
+            takes: true,
+            required: false,
+        },
+    ]
+}
+
 fn flags_for(cmd: &str) -> Vec<Flag> {
-    match cmd {
+    let mut flags = match cmd {
         "new" => vec![
             Flag {
                 name: "--kind",
@@ -493,6 +595,16 @@ fn flags_for(cmd: &str) -> Vec<Flag> {
             },
             Flag {
                 name: "--amends",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--tier",
+                takes: true,
+                required: false,
+            },
+            Flag {
+                name: "--template",
                 takes: true,
                 required: false,
             },
@@ -538,6 +650,11 @@ fn flags_for(cmd: &str) -> Vec<Flag> {
                 takes: false,
                 required: false,
             },
+            Flag {
+                name: "--verbose",
+                takes: false,
+                required: false,
+            },
         ],
         "get" => vec![
             Flag {
@@ -555,8 +672,13 @@ fn flags_for(cmd: &str) -> Vec<Flag> {
                 takes: false,
                 required: false,
             },
+            Flag {
+                name: "--verbose",
+                takes: false,
+                required: false,
+            },
         ],
-        "check" => vec![
+        "check" | "lint" => vec![
             Flag {
                 name: "--summary",
                 takes: false,
@@ -668,6 +790,11 @@ fn flags_for(cmd: &str) -> Vec<Flag> {
                 takes: false,
                 required: false,
             },
+            Flag {
+                name: "--verbose",
+                takes: false,
+                required: false,
+            },
         ],
         "supersede" => vec![
             Flag {
@@ -692,7 +819,11 @@ fn flags_for(cmd: &str) -> Vec<Flag> {
             required: false,
         }],
         _ => Vec::new(),
+    };
+    if cmd != "mcp" {
+        flags.extend(root_flags());
     }
+    flags
 }
 
 /// `get --expect STAMP`: a `sha256-c1` stamp, for exactly one id, and the

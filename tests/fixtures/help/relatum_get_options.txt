@@ -1,6 +1,10 @@
 options:
-  -h, --help      show this help message and exit
-  --last N        for a log, print only its last N sections
-  --expect STAMP  the stamp a brief gave for the one id (also written
-                  ID@STAMP); prints whether the note changed since
-  --stamp         print each note's stamp (sha256-c1) under its heading
+  -h, --help          show this help message and exit
+  --last N            for a log, print only its last N sections
+  --expect STAMP      the stamp a brief gave for the one id (also written
+                      ID@STAMP); prints whether the note changed since
+  --stamp             print each note's stamp (sha256-c1) under its heading
+  --verbose           disable compact default truncation
+  --project-root DIR  resolve nearest git root from DIR (refuses $HOME/root)
+  --allow-home-root   explicitly allow $HOME or filesystem root
+  --store DIR         explicit .swarmnotes store directory

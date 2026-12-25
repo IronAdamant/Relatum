@@ -1,5 +1,9 @@
 say in one line whether the store can be used (exit 0 either way)
 
 options:
-  -h, --help  show this help message and exit
-  --json      one line of JSON: tool, version, ready, state, summary, fix
+  -h, --help          show this help message and exit
+  --json              one line of JSON: tool, version, ready, health, state,
+                      summary, fix
+  --project-root DIR  resolve nearest git root from DIR (refuses $HOME/root)
+  --allow-home-root   explicitly allow $HOME or filesystem root
+  --store DIR         explicit .swarmnotes store directory

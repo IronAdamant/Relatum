@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+- **Embedded Velum `0.3.4` core subset (`src/velum/`):** Synced all 11 verbatim
+  leaf modules from Velum `0.3.4` (recursive proportional compaction, automatic
+  prompt-sentinel defanging in `fence_stored_data`, UTF-8-safe Windows sysroot
+  validation), updated pinned SHA-256 hashes in `tests/velum_copy.rs`, and
+  verified via `velum embed-check src/velum`.
+- **Embedded Velum `0.3.3` core subset (`src/velum/`):** Synced all 11 verbatim
+  leaf modules from Velum `0.3.3` (JSON-safe `stored_data` fence defanging and
+  root-guard hardening), delegated `src/mcp_fence.rs` to `velum::fence`, updated
+  pinned SHA-256 hashes in `tests/velum_copy.rs`, and verified via
+  `velum embed-check src/velum`.
+- **Embedded Velum `0.3.0` core subset (`src/velum/`):** Added verbatim
+  `compact.rs`, `health.rs`, `json.rs`, `json_parse.rs`, and `root.rs`
+  alongside `crypto.rs` and `stamp.rs`, pinned in `tests/velum_copy.rs` and
+  verified via `velum embed-check src/velum`.
+- **4-tier cleanroom DomainPacks & built-in immutable law packs (Ideas 1.2 & 1.14):**
+  - Added validated `tier: 1|2|3|4` frontmatter metadata (`1` Docs, `2` Core
+    Engineering, `3` Languages/Infra, `4` Repo/Org Overlays) with fail-closed
+    lint and write validation.
+  - Added universal-tier cleanroom lint (`src/cleanroom.rs`) wired into
+    `relatum check` / `relatum lint` / `relatum_check` blocking Windows drive
+    paths, UNC/verbatim paths, POSIX home/absolute paths, `$HOME`/`~/`,
+    `.swarmwork/`/`.git/` refs, and enclosing repo identifiers in Tiers 1–3
+    while allowing them in Tier 4.
+  - Shipped built-in immutable `tier: 2` DomainPack templates via
+    `relatum new --template <name>` and MCP `relatum_new { template }`:
+    `rattle-verification` (`_shared/rattle-verification-laws`) and
+    `core-engineering` (`_shared/core-engineering-laws`), demand-pageable by H2
+    section (`<id>#<slug>`).
+- **Standalone suite conventions (Field Review Request 3):**
+  - Per-call `project_root` / `--project-root`, `allow_home_root` /
+    `--allow-home-root`, and `--store` / `RELATUM_STORE` resolution backed by
+    `velum::root` (nearest git root / worktree discovery, `$HOME` and
+    filesystem-root refusal, non-git test fixture fallback, cross-repo
+    `_shared/` isolation).
+  - Compact-by-default shaping (`<= 3.5–4 KB`) via `velum::compact` on `ls`,
+    `get`, and `search` with `verbose: true` / `--verbose` opt-in.
+  - Unambiguous 5-state `health` (`UNINDEXED | INDEXING | READY_EMPTY | READY | ERROR`)
+    via `velum::health::ReadyEnvelope` in `relatum ready --json`.
+
 ## 1.9.0 - 2026-12-18
 
 - **Eliminate common MCP call failures (field report).**

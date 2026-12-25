@@ -105,7 +105,13 @@ fn ok(dir: &Path, name: &str, args: &str) -> Value {
         !result.get("isError").and_then(Value::as_bool).unwrap(),
         "{name}: {text}"
     );
-    json::parse(&text).unwrap()
+    let trimmed = text.trim();
+    let inner = trimmed
+        .strip_prefix("<stored-data>")
+        .and_then(|s| s.strip_suffix("</stored-data>"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    json::parse(inner).unwrap()
 }
 
 fn cli(dir: &Path, args: &[&str]) -> (i32, String) {

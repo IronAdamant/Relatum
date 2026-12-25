@@ -97,13 +97,21 @@ fn results_are_compact_json_matching_structured_content() {
             ("relatum_get", r#"{"ids":["_shared/report-format"]}"#),
         ],
     );
-    for result in &results {
+    for (idx, result) in results.iter().enumerate() {
         assert!(!is_error(result), "{}", text(result));
         let structured = result
             .get("structuredContent")
             .and_then(|s| s.get("result"))
             .unwrap();
-        assert_eq!(text(result), json::write_compact(structured));
+        let compact = json::write_compact(structured);
+        if idx == 0 {
+            assert_eq!(text(result), compact);
+        } else {
+            assert_eq!(
+                text(result),
+                relatum::velum::fence::fence_stored_data(&compact)
+            );
+        }
         assert!(!text(result).contains("\n  "), "{}", text(result));
     }
     let _ = std::fs::remove_dir_all(dir);

@@ -30,6 +30,7 @@ pub const KNOWN_KEYS: &[&str] = &[
     "immutable",
     "amends",
     "amended_by",
+    "tier",
 ];
 /// Longest summary, in characters. Raised from 100 in 1.4.0.
 pub const SUMMARY_MAX: usize = 200;
@@ -130,7 +131,7 @@ pub fn cleaned_id(text: &str) -> Option<String> {
         id = id[at + marker.len()..].to_string();
     }
     let mut id = id.trim_start_matches("./").trim_matches('/').to_string();
-    if id.len() > 3 && id[id.len() - 3..].eq_ignore_ascii_case(".md") {
+    if id.len() > 3 && id.as_bytes()[id.len() - 3..].eq_ignore_ascii_case(b".md") {
         id.truncate(id.len() - 3);
     }
     if !valid_id(&id) {

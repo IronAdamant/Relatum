@@ -1,5 +1,5 @@
-//! The embedded Velum core subset (`src/velum/crypto.rs`, `src/velum/stamp.rs`)
-//! is an unedited copy pinned by SHA-256 hash and tested against the canonical
+//! The embedded Velum core subset (`src/velum/{compact,crypto,fence,health,json,json_parse,root,stamp,unicode*}.rs`)
+//! is an unedited copy pinned by SHA-256 hash (`0.3.4`) and tested against the canonical
 //! stamp conformance vectors in `tests/sigillum/vectors.json`.
 
 use relatum::json::{self, Value};
@@ -10,12 +10,48 @@ use std::path::Path;
 
 const EXPECTED_FILES: &[(&str, &str)] = &[
     (
+        "compact.rs",
+        "f921bdfe8708f3e95f95b5a8bdba7826728ecf39a0a60de7ac1661aedf40e82e",
+    ),
+    (
         "crypto.rs",
         "2a776531d786a0f01cc657cc6020f3a1a9c5aa1c97a8e419c0086e1bf50cebfd",
     ),
     (
+        "fence.rs",
+        "9e4c2ab32c2667f655f986a4ed04cc69516010ecded46063db5dc40496082715",
+    ),
+    (
+        "health.rs",
+        "77e2f54b859266d7f2dec6a0576b89588ba65de3236a8052f1c736e8336158cf",
+    ),
+    (
+        "json.rs",
+        "4e130db194726393f9d8ff383b94ba596b7052b6535a1e75c4088bc22fd7c0be",
+    ),
+    (
+        "json_parse.rs",
+        "c514d82dc0007cb31761d68683a041f3c139bb2e2612b581a46e8d6a56d3e989",
+    ),
+    (
+        "root.rs",
+        "c9138164bc5ec53fd1afc2c1650a299052b50bad13e33e385c2aac2bc8d1163e",
+    ),
+    (
         "stamp.rs",
         "ba9ebcf492419381b73f6507bf029915f8c47984eaaf0e8bc5d28bfcd9b5ec65",
+    ),
+    (
+        "unicode.rs",
+        "d1898f8403b8d3fa9f1ea9cc049f61f86ee99dd29e8d52d1f62d1c5c5049e815",
+    ),
+    (
+        "unicode_nfkc.rs",
+        "bbbab19ecbabc908fa1a14d63a732968b9b41740872dec8015cdf70bf0330060",
+    ),
+    (
+        "unicode_tables.rs",
+        "77d6c0e0b3ec48f219a4e5c9398e09ee5c5d21e24052bc5adeafb2e722f3738e",
     ),
 ];
 

@@ -4,6 +4,9 @@ use crate::error::{NoteError, NoteResult};
 use crate::exclude::{self, Filter};
 use crate::grammar::{self, DIR_NAME};
 use crate::meta::{self, MetaVal, Note};
+use crate::sig_os;
+pub use crate::store_guard::canonical_dir;
+use crate::store_guard::{self, join_scope_path, same_path};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,14 +55,20 @@ pub fn shared_tier(primary: &Path) -> Option<SharedTier> {
             }
         }
     }
-    let has_external = std::env::var_os("SWARMNOTES_DIR").is_some_and(|v| !v.is_empty());
-    if !has_external {
+    let ext_env = std::env::var_os("SWARMNOTES_DIR").filter(|v| !v.is_empty())?;
+    // Only pair an external `$SWARMNOTES_DIR` scratch store with repo-tracked
+    // `_shared/` when `primary` actually is `$SWARMNOTES_DIR`; per-call
+    // `project_root` / `--store` targets must never inherit CWD's `_shared/`.
+    if !same_path(&PathBuf::from(&ext_env), primary) {
         return None;
     }
     let here = std::env::current_dir().ok()?;
     let here = canonical_dir(here);
     let mut cursor = Some(here.as_path());
     while let Some(dir) = cursor {
+        if crate::velum::root::is_home_dir(dir) || crate::velum::root::is_filesystem_root(dir) {
+            break;
+        }
         let store_dir = dir.join(DIR_NAME);
         let shared_dir = store_dir.join("_shared");
         if shared_dir.is_dir() {
@@ -76,74 +85,34 @@ pub fn shared_tier(primary: &Path) -> Option<SharedTier> {
     None
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
-    let a = canonical_dir(left.to_path_buf());
-    let b = canonical_dir(right.to_path_buf());
-    #[cfg(windows)]
-    {
-        a.to_string_lossy().to_ascii_lowercase() == b.to_string_lossy().to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
-}
-
 /// Config files (e.g. `.glossary`, `.budget`) visible to `root`, ordered with
 /// repo-tracked durable store first when durability split is active.
 pub fn config_files(root: &Path, filename: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(tier) = shared_tier(root) {
         let candidate = tier.store_dir.join(filename);
-        if candidate.is_file() {
+        if store_guard::is_regular_confined_file(&tier.store_dir, &candidate) {
             out.push(candidate);
         }
     }
     let primary = root.join(filename);
-    if primary.is_file() && !out.iter().any(|p| same_path(p, &primary)) {
+    if store_guard::is_regular_confined_file(root, &primary)
+        && !out.iter().any(|p| same_path(p, &primary))
+    {
         out.push(primary);
     }
     out
 }
 
 pub fn find_root() -> NoteResult<PathBuf> {
-    match locate()? {
-        Some(root) => Ok(root),
-        None => {
-            let prog = crate::prog::current_prog();
-            Err(NoteError::new(format!(
-                "no {DIR_NAME}/ found (`{prog} new` with a first note creates it; or run `{prog} init`, or set SWARMNOTES_DIR)"
-            )))
-        }
-    }
+    crate::root_resolve::find_root_with(&crate::root_resolve::StoreContext::default())
 }
 
-/// `$SWARMNOTES_DIR`, else the nearest `.swarmnotes/` walking up from the
-/// working directory. `None` when there is no store.
+/// `$SWARMNOTES_DIR` / `$RELATUM_STORE`, else the nearest `.swarmnotes/`
+/// walking up from the working directory (stopping before `$HOME`/roots).
+/// `None` when there is no store.
 pub fn locate() -> NoteResult<Option<PathBuf>> {
-    if let Some(env) = std::env::var_os("SWARMNOTES_DIR") {
-        if !env.is_empty() {
-            let raw = env.to_string_lossy().to_string();
-            let root = PathBuf::from(&env);
-            if !root.is_dir() {
-                return Err(NoteError::new(format!(
-                    "SWARMNOTES_DIR={raw} is not a directory"
-                )));
-            }
-            return Ok(Some(root));
-        }
-    }
-    let here = std::env::current_dir().map_err(|err| NoteError::new(err.to_string()))?;
-    let here = canonical_dir(here);
-    let mut cursor = Some(here.as_path());
-    while let Some(dir) = cursor {
-        let candidate = dir.join(DIR_NAME);
-        if candidate.is_dir() {
-            return Ok(Some(candidate));
-        }
-        cursor = dir.parent();
-    }
-    Ok(None)
+    crate::root_resolve::locate_with(&crate::root_resolve::StoreContext::default())
 }
 
 /// The directory a scope names under the store.
@@ -169,11 +138,13 @@ pub fn resolve_read_path(root: &Path, note_id: &str) -> NoteResult<(PathBuf, Pat
     if let Some(rest) = note_id.strip_prefix("_shared/") {
         if let Some(tier) = shared_tier(root) {
             let candidate = tier.shared_dir.join(format!("{rest}.md"));
-            if candidate.is_file() {
+            store_guard::ensure_confined(&tier.store_dir, &candidate)?;
+            if store_guard::is_regular_file(&candidate) {
                 return Ok((tier.store_dir, candidate));
             }
         }
     }
+    store_guard::ensure_confined(root, &primary_path)?;
     Ok((root.to_path_buf(), primary_path))
 }
 
@@ -184,16 +155,19 @@ pub fn resolve_write_path(root: &Path, note_id: &str) -> NoteResult<(PathBuf, Pa
     let primary_path = note_path(root, note_id)?;
     if let Some(rest) = note_id.strip_prefix("_shared/") {
         if let Some(tier) = shared_tier(root) {
-            return Ok((tier.store_dir, tier.shared_dir.join(format!("{rest}.md"))));
+            let candidate = tier.shared_dir.join(format!("{rest}.md"));
+            store_guard::ensure_confined(&tier.store_dir, &candidate)?;
+            return Ok((tier.store_dir, candidate));
         }
     }
+    store_guard::ensure_confined(root, &primary_path)?;
     Ok((root.to_path_buf(), primary_path))
 }
 
 /// Whether a scope directory exists in either `root` or the durable `_shared/` tier.
 pub fn scope_exists(root: &Path, scope: &str) -> bool {
     let scope = scope.trim_matches('/');
-    if scope_dir(root, scope).is_dir() {
+    if store_guard::is_confined_dir(root, &scope_dir(root, scope)) {
         return true;
     }
     if scope == "_shared" || scope.starts_with("_shared/") {
@@ -202,7 +176,10 @@ pub fn scope_exists(root: &Path, scope: &str) -> bool {
                 .strip_prefix("_shared")
                 .unwrap_or("")
                 .trim_start_matches('/');
-            return join_scope_path(&tier.shared_dir, sub).is_dir();
+            return store_guard::is_confined_dir(
+                &tier.store_dir,
+                &join_scope_path(&tier.shared_dir, sub),
+            );
         }
     }
     false
@@ -214,9 +191,10 @@ pub fn note_id_of(root: &Path, path: &Path) -> String {
         Err(_) => path.to_path_buf(),
     };
     let mut text = rel.to_string_lossy().replace('\\', "/");
-    if let Some(stripped) = text.strip_suffix(".md") {
-        text = stripped.to_string();
-    } else if cfg!(windows) && text.len() >= 3 && text[text.len() - 3..].eq_ignore_ascii_case(".md")
+    if text.ends_with(".md")
+        || (cfg!(windows)
+            && text.len() >= 3
+            && text.as_bytes()[text.len() - 3..].eq_ignore_ascii_case(b".md"))
     {
         text.truncate(text.len() - 3);
     }
@@ -231,7 +209,7 @@ pub fn load(root: &Path, note_id: &str) -> NoteResult<Note> {
 /// same checks and errors as `load`.
 pub fn load_text(root: &Path, note_id: &str) -> NoteResult<String> {
     let (eff_root, path) = resolve_read_path(root, note_id)?;
-    if !path.is_file() {
+    if !store_guard::is_regular_file(&path) {
         return Err(NoteError::new(format!("no such note: {note_id}")));
     }
     if let Some(why) = excluded_id(&eff_root, note_id) {
@@ -263,23 +241,33 @@ pub fn excluded_scope(root: &Path, scope: &str) -> Option<String> {
     Filter::load(root).why_excluded(root, &parts, true)
 }
 
-/// The note file of `note_id` as a store walk would list it, or `None`
-/// when the id is not valid, has no file, or is excluded.
-pub fn find_note(root: &Path, note_id: &str, timed: bool) -> Option<Found> {
-    let (eff_root, path) = resolve_read_path(root, note_id).ok()?;
-    if !path.is_file() || excluded_id(&eff_root, note_id).is_some() {
-        return None;
+/// The note file of `note_id` as a store walk would list it, returning `Err`
+/// on symlink/junction escapes and `Ok(None)` when the id is invalid, missing,
+/// or excluded.
+pub fn try_find_note(root: &Path, note_id: &str, timed: bool) -> NoteResult<Option<Found>> {
+    if !grammar::valid_id(note_id) {
+        return Ok(None);
+    }
+    let (eff_root, path) = resolve_read_path(root, note_id)?;
+    if !store_guard::is_regular_file(&path) || excluded_id(&eff_root, note_id).is_some() {
+        return Ok(None);
     }
     let stamp = timed
-        .then(|| fs::metadata(&path).ok())
+        .then(|| fs::symlink_metadata(&path).ok())
         .flatten()
         .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
-    Some(Found {
+    Ok(Some(Found {
         id: note_id.to_string(),
         path,
         modified: stamp.map(|(time, _)| time),
         len: stamp.map(|(_, len)| len),
-    })
+    }))
+}
+
+/// The note file of `note_id` as a store walk would list it, or `None`
+/// when the id is not valid, has no file, is excluded, or escapes the store.
+pub fn find_note(root: &Path, note_id: &str, timed: bool) -> Option<Found> {
+    try_find_note(root, note_id, timed).ok().flatten()
 }
 
 pub fn iter_notes(root: &Path, scope: &str) -> NoteResult<Vec<(String, PathBuf)>> {
@@ -319,7 +307,9 @@ pub fn walk_notes(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found
     let mut merged: BTreeMap<String, Found> = BTreeMap::new();
     let mut found_any_dir = false;
 
-    if join_scope_path(root, scope).is_dir() {
+    let primary_base = join_scope_path(root, scope);
+    store_guard::ensure_confined(root, &primary_base)?;
+    if store_guard::is_confined_dir(root, &primary_base) {
         found_any_dir = true;
         for item in walk_single(root, scope, timed)? {
             merged.insert(item.id.clone(), item);
@@ -331,7 +321,8 @@ pub fn walk_notes(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found
         .unwrap_or("")
         .trim_start_matches('/');
     let shared_base = join_scope_path(&tier.shared_dir, shared_sub);
-    if shared_base.is_dir() {
+    store_guard::ensure_confined(&tier.store_dir, &shared_base)?;
+    if store_guard::is_confined_dir(&tier.store_dir, &shared_base) {
         found_any_dir = true;
         let shared_items = walk_shared_tier(&tier, shared_sub, timed)?;
         for item in shared_items {
@@ -348,6 +339,7 @@ pub fn walk_notes(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found
 
 fn walk_shared_tier(tier: &SharedTier, subscope: &str, timed: bool) -> NoteResult<Vec<Found>> {
     let base = join_scope_path(&tier.shared_dir, subscope);
+    let canon_root = store_guard::ensure_confined_dir(&tier.store_dir, &base)?;
     let filter = Filter::load(&tier.store_dir);
     let mut rel = vec!["_shared".to_string()];
     rel.extend(
@@ -365,6 +357,7 @@ fn walk_shared_tier(tier: &SharedTier, subscope: &str, timed: bool) -> NoteResul
     let mut files = Vec::new();
     let walk = Walk {
         filter: &filter,
+        canon_root: &canon_root,
         timed,
     };
     walk.dir(&base, &mut rel, &mut files)?;
@@ -385,7 +378,8 @@ fn walk_shared_tier(tier: &SharedTier, subscope: &str, timed: bool) -> NoteResul
 
 fn walk_single(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found>> {
     let base = join_scope_path(root, scope);
-    if !base.is_dir() {
+    let canon_root = store_guard::ensure_confined_dir(root, &base)?;
+    if !store_guard::is_confined_dir(root, &base) {
         return Err(NoteError::new(format!("no such scope: {scope}")));
     }
     let filter = Filter::load(root);
@@ -403,6 +397,7 @@ fn walk_single(root: &Path, scope: &str, timed: bool) -> NoteResult<Vec<Found>> 
     }
     let walk = Walk {
         filter: &filter,
+        canon_root: &canon_root,
         timed,
     };
     walk.dir(&base, &mut rel.clone(), &mut files)?;
@@ -422,13 +417,15 @@ type Stamp = Option<(SystemTime, u64)>;
 
 struct Walk<'a> {
     filter: &'a Filter,
+    canon_root: &'a Path,
     timed: bool,
 }
 
 impl Walk<'_> {
     /// One folder of the store. `rel` is its path from the root. Names
-    /// starting with `.`, folders holding `.not-notes`, and paths matching
-    /// `.relatumignore` are skipped with everything below them.
+    /// starting with `.`, folders holding `.not-notes`, symlinks/reparse
+    /// points, and paths matching `.relatumignore` are skipped with everything
+    /// below them.
     fn dir(
         &self,
         dir: &Path,
@@ -447,14 +444,12 @@ impl Walk<'_> {
                 continue;
             }
             let path = entry.path();
-            let ft = entry
-                .file_type()
-                .map_err(|err| NoteError::new(err.to_string()))?;
-            let (is_dir, is_file) = if ft.is_symlink() {
-                (false, path.is_file())
-            } else {
-                (ft.is_dir(), ft.is_file())
-            };
+            let meta =
+                fs::symlink_metadata(&path).map_err(|err| NoteError::new(err.to_string()))?;
+            if sig_os::is_symlink_or_reparse(&meta) {
+                continue;
+            }
+            let (is_dir, is_file) = (meta.is_dir(), meta.is_file());
             if !(is_dir || is_file && is_md_name(&name)) {
                 continue;
             }
@@ -467,20 +462,14 @@ impl Walk<'_> {
                 }
             }
             if is_dir {
-                self.dir(&path, rel, out)?;
+                if store_guard::is_within_canon_root(&path, self.canon_root) {
+                    self.dir(&path, rel, out)?;
+                }
             } else {
-                let stamp = if !self.timed {
-                    None
-                } else if ft.is_symlink() {
-                    fs::metadata(&path)
-                        .ok()
-                        .and_then(|meta| Some((meta.modified().ok()?, meta.len())))
-                } else {
-                    entry
-                        .metadata()
-                        .ok()
-                        .and_then(|meta| Some((meta.modified().ok()?, meta.len())))
-                };
+                let stamp = self
+                    .timed
+                    .then(|| Some((meta.modified().ok()?, meta.len())))
+                    .flatten();
                 out.push((path, stamp));
             }
             rel.pop();
@@ -498,20 +487,6 @@ fn is_md_name(name: &std::ffi::OsStr) -> bool {
     }
 }
 
-fn join_scope_path(root: &Path, scope: &str) -> PathBuf {
-    if scope.is_empty() {
-        return root.to_path_buf();
-    }
-    let mut out = root.to_path_buf();
-    for part in scope.split(['/', '\\']) {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        out.push(part);
-    }
-    out
-}
-
 pub fn create(root: &Path, note_id: &str, note: &Note) -> NoteResult<PathBuf> {
     let (eff_root, path) = resolve_write_path(root, note_id)?;
     if let Some(why) = excluded_id(&eff_root, note_id) {
@@ -521,7 +496,7 @@ pub fn create(root: &Path, note_id: &str, note: &Note) -> NoteResult<PathBuf> {
             exclude::IGNORE_FILE
         )));
     }
-    if path.is_file() {
+    if store_guard::is_regular_file(&path) {
         if let Ok(existing_text) = meta::read_note_text(&path) {
             if meta::parse(&existing_text).is_immutable() {
                 return Err(crate::sig::immutable_refusal(note_id));
@@ -531,6 +506,7 @@ pub fn create(root: &Path, note_id: &str, note: &Note) -> NoteResult<PathBuf> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| NoteError::new(err.to_string()))?;
     }
+    store_guard::ensure_confined(&eff_root, &path)?;
     match meta::create_note_file(&path, &meta::render(note)) {
         Ok(()) => Ok(path),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(NoteError::new(
@@ -541,7 +517,10 @@ pub fn create(root: &Path, note_id: &str, note: &Note) -> NoteResult<PathBuf> {
 }
 
 pub fn ensure_store(root: &Path) -> NoteResult<PathBuf> {
+    let path = note_path(root, "_shared/report-format")?;
+    store_guard::ensure_confined(root, &path)?;
     fs::create_dir_all(root.join("_shared")).map_err(|err| NoteError::new(err.to_string()))?;
+    store_guard::ensure_confined(root, &path)?;
     let note = Note {
         fields: vec![
             ("kind".into(), MetaVal::Str("format".into())),
@@ -557,7 +536,6 @@ pub fn ensure_store(root: &Path) -> NoteResult<PathBuf> {
         body: DEFAULT_REPORT_FORMAT.to_string(),
         header: None,
     };
-    let path = note_path(root, "_shared/report-format")?;
     match meta::create_note_file(&path, &meta::render(&note)) {
         Ok(()) => Ok(root.to_path_buf()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(root.to_path_buf()),
@@ -567,52 +545,15 @@ pub fn ensure_store(root: &Path) -> NoteResult<PathBuf> {
 
 /// The store for a write (`relatum new`, `relatum_new`). With none, the
 /// write creates it where `init` would (`SWARMNOTES_DIR`, else
-/// `.swarmnotes/` in the working directory); the second value is then the
+/// `.swarmnotes/` in the active project root); the second value is then the
 /// new store's path, so the caller can say so once.
 pub fn root_for_write() -> NoteResult<(PathBuf, Option<String>)> {
-    match locate() {
-        Ok(Some(root)) => Ok((root, None)),
-        Ok(None) | Err(_) => {
-            let root = create_default_store()?;
-            let shown = canonical_dir(root.clone()).display().to_string();
-            Ok((root, Some(shown)))
-        }
-    }
+    crate::root_resolve::root_for_write_with(&crate::root_resolve::StoreContext::default())
 }
 
 /// What a write that created the store says about it, once.
 pub fn created_text(shown: &str) -> String {
     format!("{shown} (there was no store; it now also holds _shared/report-format)")
-}
-
-fn create_default_store() -> NoteResult<PathBuf> {
-    let env = std::env::var("SWARMNOTES_DIR").unwrap_or_default();
-    let env = env.trim();
-    let target = if env.is_empty() {
-        crate::mcp_support::store_for_init(".")?
-    } else {
-        fs::create_dir_all(env).map_err(|err| {
-            NoteError::new(format!("SWARMNOTES_DIR={env} cannot be created: {err}"))
-        })?;
-        crate::mcp_support::store_for_init(env)?
-    };
-    ensure_store(&target)
-}
-
-pub fn canonical_dir(path: PathBuf) -> PathBuf {
-    match fs::canonicalize(&path) {
-        Ok(found) => strip_verbatim(found),
-        Err(_) => path,
-    }
-}
-
-fn strip_verbatim(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    }
 }
 
 pub fn init_display(path: &str) -> String {

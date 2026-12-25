@@ -93,6 +93,14 @@ impl Note {
         self.get_str("immutable")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
     }
+
+    /// Validated DomainPack tier (`1..=4`) from frontmatter, if present and valid.
+    pub fn tier(&self) -> Option<u8> {
+        crate::cleanroom::parse_note_tier(self)
+            .ok()
+            .flatten()
+            .map(crate::cleanroom::Tier::as_u8)
+    }
 }
 
 pub fn read_note_text(path: &Path) -> NoteResult<String> {
@@ -242,15 +250,12 @@ pub fn load_problem(text: &str) -> Option<String> {
         Block::Unclosed => return Some("header is not closed (no second --- line)".into()),
         Block::Closed(block) => block,
     };
-    for line in block.lines() {
+    for (idx, line) in block.lines().enumerate() {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
         if !line.contains(':') {
-            return Some(format!(
-                "header line is not key: value: {}",
-                clip(line.trim(), 40)
-            ));
+            return Some(format!("header line {} is not key: value", idx + 2));
         }
     }
     let note = parse(text);
@@ -266,9 +271,10 @@ pub fn load_problem(text: &str) -> Option<String> {
         Some(MetaVal::List(_)) => "[list]",
     };
     if !crate::grammar::STATUSES.contains(&status) {
+        let safe = crate::mcp_redact::redact_secrets(status);
         return Some(format!(
             "status `{}` is not active, draft or superseded",
-            clip(status, 20)
+            clip(&safe, 20)
         ));
     }
     let target = note.get("superseded_by");
@@ -276,10 +282,11 @@ pub fn load_problem(text: &str) -> Option<String> {
         match target {
             Some(MetaVal::Str(next)) if crate::grammar::valid_id(next) => {}
             Some(MetaVal::Str(next)) if !next.is_empty() => {
+                let safe = crate::mcp_redact::redact_secrets(next);
                 return Some(format!(
                     "superseded_by `{}` is not a note id",
-                    clip(next, 60)
-                ))
+                    clip(&safe, 60)
+                ));
             }
             _ => return Some("status is superseded but superseded_by is missing".into()),
         }
@@ -305,6 +312,20 @@ pub fn clip(text: &str, n: usize) -> String {
     }
 }
 
+fn is_safe_frontmatter_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 32
+        && !key.starts_with("--")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && !(key.len() >= 16
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        && crate::mcp_redact::redact_secrets(key) == key
+}
+
 pub fn frontmatter_issues(text: &str) -> Vec<String> {
     let block = match split_frontmatter(text) {
         Block::Missing => return vec!["missing frontmatter".to_string()],
@@ -313,18 +334,19 @@ pub fn frontmatter_issues(text: &str) -> Vec<String> {
     };
     let mut issues = Vec::new();
     let mut seen = Vec::new();
-    for line in block.lines() {
+    for (idx, line) in block.lines().enumerate() {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
         let Some((key, _)) = line.split_once(':') else {
-            issues.push(format!(
-                "frontmatter line is not key: value ({})",
-                line.trim()
-            ));
+            issues.push(format!("frontmatter line {} is not key: value", idx + 2));
             continue;
         };
         let key = key.trim();
+        if !is_safe_frontmatter_key(key) {
+            issues.push(format!("frontmatter line {} is not key: value", idx + 2));
+            continue;
+        }
         if seen.iter().any(|seen_key: &String| seen_key == key) {
             issues.push(format!("duplicate frontmatter key: {key}"));
         }
@@ -457,7 +479,8 @@ fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
         match replace_file(from, to) {
             Err(err)
                 if cfg!(windows)
-                    && err.kind() == std::io::ErrorKind::PermissionDenied
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33)))
                     && tries < 2000 =>
             {
                 tries += 1;

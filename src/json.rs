@@ -67,12 +67,16 @@ impl fmt::Display for JsonError {
     }
 }
 
+/// Maximum nested JSON container depth (`[` / `{`) before returning a parse
+/// error, preventing call-stack overflow on adversarial deeply nested inputs.
+pub const MAX_JSON_DEPTH: usize = 128;
+
 pub fn parse(input: &str) -> Result<Value, JsonError> {
     let mut p = Parser {
         s: input.as_bytes(),
         i: 0,
     };
-    let value = p.parse_value()?;
+    let value = p.parse_value(0)?;
     p.skip();
     if p.i != p.s.len() {
         return Err(p.err("trailing data"));
@@ -98,7 +102,7 @@ impl Parser<'_> {
         }
     }
 
-    fn parse_value(&mut self) -> Result<Value, JsonError> {
+    fn parse_value(&mut self, depth: usize) -> Result<Value, JsonError> {
         self.skip();
         if self.i >= self.s.len() {
             return Err(self.err("unexpected end"));
@@ -108,8 +112,8 @@ impl Parser<'_> {
             b't' => self.consume_lit(b"true", Value::Bool(true)),
             b'f' => self.consume_lit(b"false", Value::Bool(false)),
             b'"' => Ok(Value::String(self.parse_string()?)),
-            b'[' => self.parse_array(),
-            b'{' => self.parse_object(),
+            b'[' => self.parse_array(depth),
+            b'{' => self.parse_object(depth),
             b'-' | b'0'..=b'9' => self.parse_number(),
             _ => Err(self.err("invalid value")),
         }
@@ -236,7 +240,10 @@ impl Parser<'_> {
         Ok(n)
     }
 
-    fn parse_array(&mut self) -> Result<Value, JsonError> {
+    fn parse_array(&mut self, depth: usize) -> Result<Value, JsonError> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(self.err("maximum nesting depth exceeded"));
+        }
         self.i += 1;
         let mut items = Vec::new();
         self.skip();
@@ -245,7 +252,7 @@ impl Parser<'_> {
             return Ok(Value::Array(items));
         }
         loop {
-            items.push(self.parse_value()?);
+            items.push(self.parse_value(depth + 1)?);
             self.skip();
             if self.i >= self.s.len() {
                 return Err(self.err("unterminated array"));
@@ -264,7 +271,10 @@ impl Parser<'_> {
         Ok(Value::Array(items))
     }
 
-    fn parse_object(&mut self) -> Result<Value, JsonError> {
+    fn parse_object(&mut self, depth: usize) -> Result<Value, JsonError> {
+        if depth >= MAX_JSON_DEPTH {
+            return Err(self.err("maximum nesting depth exceeded"));
+        }
         self.i += 1;
         let mut pairs = Vec::new();
         self.skip();
@@ -283,7 +293,7 @@ impl Parser<'_> {
                 return Err(self.err("expected colon"));
             }
             self.i += 1;
-            let value = self.parse_value()?;
+            let value = self.parse_value(depth + 1)?;
             pairs.push((key, value));
             self.skip();
             if self.i >= self.s.len() {
@@ -303,9 +313,21 @@ impl Parser<'_> {
 }
 
 fn utf8_char(bytes: &[u8]) -> Option<(char, usize)> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let ch = text.chars().next()?;
-    Some((ch, ch.len_utf8()))
+    let first = *bytes.first()?;
+    if first < 0x80 {
+        return Some((first as char, 1));
+    }
+    let width = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    let ch = std::str::from_utf8(bytes.get(..width)?)
+        .ok()?
+        .chars()
+        .next()?;
+    Some((ch, width))
 }
 
 pub fn write_compact(value: &Value) -> String {

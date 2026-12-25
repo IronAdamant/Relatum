@@ -115,7 +115,13 @@ fn result_ok(res: &Value) -> Value {
         Some(false),
         "{txt}"
     );
-    json::parse(txt).unwrap()
+    let trimmed = txt.trim();
+    let inner = trimmed
+        .strip_prefix("<stored-data>")
+        .and_then(|s| s.strip_suffix("</stored-data>"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    json::parse(inner).unwrap()
 }
 
 #[test]

@@ -236,62 +236,88 @@ fn bool_prop(title: &str) -> Value {
     ])
 }
 
-fn init_schema() -> Value {
-    schema(
-        &prog::tool("init"),
-        json::obj(vec![("path", str_prop("Path", Some(".")))]),
-        &[],
+fn root_props() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "project_root",
+            described(
+                optional_str("Project Root"),
+                "Optional project or repository path; resolves nearest git root and refuses $HOME or filesystem roots unless allow_home_root is true.",
+            ),
+        ),
+        (
+            "allow_home_root",
+            described(
+                bool_prop("Allow Home Root"),
+                "Explicitly permit $HOME or a filesystem root as project_root.",
+            ),
+        ),
+    ]
+}
+
+fn verbose_prop() -> (&'static str, Value) {
+    (
+        "verbose",
+        described(
+            bool_prop("Verbose"),
+            "Return full unclipped output instead of the compact inline budget.",
+        ),
     )
 }
 
+fn init_schema() -> Value {
+    let mut props = vec![("path", str_prop("Path", Some(".")))];
+    props.extend(root_props());
+    schema(&prog::tool("init"), json::obj(props), &[])
+}
+
 fn ls_schema() -> Value {
-    schema(
-        &prog::tool("ls"),
-        json::obj(vec![
-            ("scope", str_prop("Scope", Some(""))),
-            ("kind", optional_str("Kind")),
-            ("include_superseded", bool_prop("Include Superseded")),
-            ("tag", optional_str("Tag")),
-            (
-                "limit",
-                described(
-                    optional_typed("Limit", "integer"),
-                    "Return at most this many notes. When notes are left out, the result has more (how many).",
+    let mut props = vec![
+        ("scope", str_prop("Scope", Some(""))),
+        ("kind", optional_str("Kind")),
+        ("include_superseded", bool_prop("Include Superseded")),
+        ("tag", optional_str("Tag")),
+        (
+            "limit",
+            described(
+                optional_typed("Limit", "integer"),
+                "Return at most this many notes. When notes are left out, the result has more (how many).",
+            ),
+        ),
+        (
+            "since",
+            described(
+                optional_str("Since"),
+                "Only notes written or changed at or after this time: a date such as 2026-11-05 \
+                 (from local midnight, the calendar updated uses) or a time such as \
+                 2026-11-05T14:30:00Z or 2026-11-05T14:30:00+11:00 (no zone means local). \
+                 Pass a modified value from an earlier details listing to see what is new.",
+            ),
+        ),
+        (
+            "details",
+            described(
+                bool_prop("Details"),
+                "Also return author, updated, and modified (file time, UTC) per note.",
+            ),
+        ),
+        (
+            "include_bodies",
+            described(
+                bool_prop("Include Bodies"),
+                &format!(
+                    "Also return each body, cut at {one} characters ({all} in all); truncated: true \
+                     marks a cut, and {get} returns the whole note.",
+                    get = prog::tool("get"),
+                    one = crate::ops::LS_BODY_MAX,
+                    all = crate::ops::LS_BODIES_TOTAL,
                 ),
             ),
-            (
-                "since",
-                described(
-                    optional_str("Since"),
-                    "Only notes written or changed at or after this time: a date such as 2026-11-05 \
-                     (from local midnight, the calendar updated uses) or a time such as \
-                     2026-11-05T14:30:00Z or 2026-11-05T14:30:00+11:00 (no zone means local). \
-                     Pass a modified value from an earlier details listing to see what is new.",
-                ),
-            ),
-            (
-                "details",
-                described(
-                    bool_prop("Details"),
-                    "Also return author, updated, and modified (file time, UTC) per note.",
-                ),
-            ),
-            (
-                "include_bodies",
-                described(
-                    bool_prop("Include Bodies"),
-                    &format!(
-                        "Also return each body, cut at {one} characters ({all} in all); truncated: true \
-                         marks a cut, and {get} returns the whole note.",
-                        get = prog::tool("get"),
-                        one = crate::ops::LS_BODY_MAX,
-                        all = crate::ops::LS_BODIES_TOTAL,
-                    ),
-                ),
-            ),
-        ]),
-        &[],
-    )
+        ),
+    ];
+    props.push(verbose_prop());
+    props.extend(root_props());
+    schema(&prog::tool("ls"), json::obj(props), &[])
 }
 
 /// A property schema with a description, for arguments an LLM fills.
@@ -318,64 +344,63 @@ fn optional_typed(title: &str, type_name: &str) -> Value {
 }
 
 fn get_schema() -> Value {
-    schema(
-        &prog::tool("get"),
-        json::obj(vec![
-            (
-                "ids",
-                described(
-                    json::obj(vec![
-                        (
-                            "anyOf",
-                            json::arr(vec![
-                                json::obj(vec![
-                                    ("items", json::obj(vec![("type", json::s("string"))])),
-                                    ("type", json::s("array")),
-                                ]),
-                                json::obj(vec![("type", json::s("string"))]),
-                                json::obj(vec![("type", json::s("null"))]),
+    let mut props = vec![
+        (
+            "ids",
+            described(
+                json::obj(vec![
+                    (
+                        "anyOf",
+                        json::arr(vec![
+                            json::obj(vec![
+                                ("items", json::obj(vec![("type", json::s("string"))])),
+                                ("type", json::s("array")),
                             ]),
-                        ),
-                        ("default", Value::Null),
-                        ("title", json::s("Ids")),
-                    ]),
-                    "List of note ids to read (e.g. [\"net/retry\"]), or a single id string.",
-                ),
+                            json::obj(vec![("type", json::s("string"))]),
+                            json::obj(vec![("type", json::s("null"))]),
+                        ]),
+                    ),
+                    ("default", Value::Null),
+                    ("title", json::s("Ids")),
+                ]),
+                "List of note ids to read (e.g. [\"net/retry\"]), or a single id string.",
             ),
-            (
-                "id",
-                described(
-                    optional_str("Id"),
-                    "Single note id to read, alternative to ids.",
-                ),
+        ),
+        (
+            "id",
+            described(
+                optional_str("Id"),
+                "Single note id to read, alternative to ids.",
             ),
-            (
-                "include_superseded",
-                described(
-                    bool_prop("Include Superseded"),
-                    "Also return superseded: the notes each live note replaced (id, superseded_by, \
-                     summary, body), oldest first. For handoffs written as deltas.",
-                ),
+        ),
+        (
+            "include_superseded",
+            described(
+                bool_prop("Include Superseded"),
+                "Also return superseded: the notes each live note replaced (id, superseded_by, \
+                 summary, body), oldest first. For handoffs written as deltas.",
             ),
-            (
-                "last",
-                described(
-                    optional_typed("Last", "integer"),
-                    "For a log: return only its last N sections. Other notes come back whole.",
-                ),
+        ),
+        (
+            "last",
+            described(
+                optional_typed("Last", "integer"),
+                "For a log: return only its last N sections. Other notes come back whole.",
             ),
-            (
-                "expect",
-                described(
-                    optional_str("Expect"),
-                    "With one id: the stamp your brief gave for it (sha256-c1:...). If the note \
-                     returned (after following superseded_by) has another stamp, it carries \
-                     changed_since_brief: true and expected. Same as writing the id as id@stamp.",
-                ),
+        ),
+        (
+            "expect",
+            described(
+                optional_str("Expect"),
+                "With one id: the stamp your brief gave for it (sha256-c1:...). If the note \
+                 returned (after following superseded_by) has another stamp, it carries \
+                 changed_since_brief: true and expected. Same as writing the id as id@stamp.",
             ),
-        ]),
-        &[],
-    )
+        ),
+    ];
+    props.push(verbose_prop());
+    props.extend(root_props());
+    schema(&prog::tool("get"), json::obj(props), &[])
 }
 
 /// A summary argument: its limit is in the schema and the description.
@@ -410,6 +435,20 @@ fn new_schema() -> Value {
         ),
     ));
     properties.push((
+        "tier",
+        described(
+            optional_typed("Tier", "integer"),
+            "DomainPack tier: 1 (Docs), 2 (Core Engineering), 3 (Languages/Infra), or 4 (Repo/Org Overlays).",
+        ),
+    ));
+    properties.push((
+        "template",
+        described(
+            optional_str("Template"),
+            "Built-in immutable DomainPack template: rattle-verification or core-engineering.",
+        ),
+    ));
+    properties.push((
         "notes",
         described(
             json::obj(vec![
@@ -427,7 +466,8 @@ fn new_schema() -> Value {
              one bad note writes none.",
         ),
     ));
-    // No required list: a call sends one note's fields or notes.
+    properties.extend(root_props());
+    // No required list: a call sends one note's fields, template, or notes.
     schema(&prog::tool("new"), json::obj(properties), &[])
 }
 
@@ -490,6 +530,8 @@ fn note_item() -> Value {
                 ),
                 ("supersedes", string()),
                 ("amends", string()),
+                ("tier", json::obj(vec![("type", json::s("integer"))])),
+                ("immutable", json::obj(vec![("type", json::s("boolean"))])),
             ]),
         ),
         (
@@ -515,122 +557,118 @@ fn edit_schema() -> Value {
         ("default", Value::Null),
         ("title", json::s("Tags")),
     ]);
-    schema(
-        &prog::tool("edit"),
-        json::obj(vec![
-            (
-                "id",
-                described(str_prop("Id", None), "The note to correct."),
+    let mut props = vec![
+        (
+            "id",
+            described(str_prop("Id", None), "The note to correct."),
+        ),
+        (
+            "author",
+            described(
+                str_prop("Author", None),
+                "Who is editing; must be the note's author.",
             ),
-            (
-                "author",
-                described(
-                    str_prop("Author", None),
-                    "Who is editing; must be the note's author.",
-                ),
+        ),
+        (
+            "summary",
+            summary_prop(
+                optional_str("Summary"),
+                &format!("New one-line summary, at most {SUMMARY_MAX} characters."),
             ),
-            (
-                "summary",
-                summary_prop(
-                    optional_str("Summary"),
-                    &format!("New one-line summary, at most {SUMMARY_MAX} characters."),
-                ),
+        ),
+        (
+            "body",
+            described(optional_str("Body"), "New body; replaces the whole body."),
+        ),
+        (
+            "tags",
+            described(tags, "New tag slugs; [] removes the tags."),
+        ),
+        (
+            "amends",
+            described(
+                optional_str("Amends"),
+                "Id of an older note this one amends; adds amended_by on that note in the same call.",
             ),
-            (
-                "body",
-                described(optional_str("Body"), "New body; replaces the whole body."),
-            ),
-            (
-                "tags",
-                described(tags, "New tag slugs; [] removes the tags."),
-            ),
-            (
-                "amends",
-                described(
-                    optional_str("Amends"),
-                    "Id of an older note this one amends; adds amended_by on that note in the same call.",
-                ),
-            ),
-        ]),
-        &["id", "author"],
-    )
+        ),
+    ];
+    props.extend(root_props());
+    schema(&prog::tool("edit"), json::obj(props), &["id", "author"])
 }
 
 fn supersede_schema() -> Value {
-    schema(
-        &prog::tool("supersede"),
-        json::obj(vec![
-            ("old", str_prop("Old", None)),
-            ("new", str_prop("New", None)),
-        ]),
-        &["old", "new"],
-    )
+    let mut props = vec![
+        ("old", str_prop("Old", None)),
+        ("new", str_prop("New", None)),
+    ];
+    props.extend(root_props());
+    schema(&prog::tool("supersede"), json::obj(props), &["old", "new"])
 }
 
 fn check_schema() -> Value {
-    schema(
-        &prog::tool("check"),
-        json::obj(vec![
-            (
-                "full",
-                described(
-                    bool_prop("Full"),
-                    "Every problem line instead of the summary, a page at a time.",
-                ),
+    let mut props = vec![
+        (
+            "full",
+            described(
+                bool_prop("Full"),
+                "Every problem line instead of the summary, a page at a time.",
             ),
-            (
-                "scope",
-                described(
-                    str_prop("Scope", Some("")),
-                    "Check one folder only (e.g. m6/fx).",
-                ),
+        ),
+        (
+            "scope",
+            described(
+                str_prop("Scope", Some("")),
+                "Check one folder only (e.g. m6/fx).",
             ),
-            (
-                "offset",
-                described(
-                    optional_typed("Offset", "integer"),
-                    "With full: the next_offset of the last page.",
-                ),
+        ),
+        (
+            "offset",
+            described(
+                optional_typed("Offset", "integer"),
+                "With full: the next_offset of the last page.",
             ),
-            (
-                "limit",
-                described(
-                    optional_typed("Limit", "integer"),
-                    "With full: lines per page (default 100).",
-                ),
+        ),
+        (
+            "limit",
+            described(
+                optional_typed("Limit", "integer"),
+                "With full: lines per page (default 100).",
             ),
-        ]),
-        &[],
-    )
+        ),
+    ];
+    props.extend(root_props());
+    schema(&prog::tool("check"), json::obj(props), &[])
 }
 
 fn append_schema() -> Value {
+    let mut props = vec![
+        ("id", described(str_prop("Id", None), "The log note.")),
+        (
+            "heading",
+            described(
+                str_prop("Heading", None),
+                "One line naming this entry; the date and time are added for you.",
+            ),
+        ),
+        (
+            "body",
+            described(
+                str_prop("Body", None),
+                "The entry. Use ### for headings inside it.",
+            ),
+        ),
+        (
+            "summary",
+            summary_prop(
+                optional_str("Summary"),
+                "Optional one-line summary when the first append creates the log.",
+            ),
+        ),
+    ];
+    props.extend(root_props());
     schema(
         &prog::tool("append"),
-        json::obj(vec![
-            ("id", described(str_prop("Id", None), "The log note.")),
-            (
-                "heading",
-                described(
-                    str_prop("Heading", None),
-                    "One line naming this entry; the date and time are added for you.",
-                ),
-            ),
-            (
-                "body",
-                described(
-                    str_prop("Body", None),
-                    "The entry. Use ### for headings inside it.",
-                ),
-            ),
-            (
-                "summary",
-                summary_prop(
-                    optional_str("Summary"),
-                    "Optional one-line summary when the first append creates the log.",
-                ),
-            ),
-        ]),
+        json::obj(props),
         &["id", "heading", "body"],
     )
 }

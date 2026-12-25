@@ -118,13 +118,19 @@ fn result_text(res: &Value) -> String {
 }
 
 fn result_ok(res: &Value) -> Value {
+    let raw = result_text(res);
     assert_eq!(
         res.get("isError").and_then(Value::as_bool),
         Some(false),
-        "{}",
-        result_text(res)
+        "{raw}"
     );
-    json::parse(&result_text(res)).unwrap()
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix("<stored-data>")
+        .and_then(|s| s.strip_suffix("</stored-data>"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    json::parse(inner).unwrap()
 }
 
 #[test]

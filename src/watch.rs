@@ -27,7 +27,17 @@ impl Watch {
     /// once, in one line. With `quiet` the files are recorded and nothing is
     /// said (`check` reports everything itself).
     pub fn notices(&mut self, tool: &dyn Fn(&str) -> Option<String>, quiet: bool) -> Vec<String> {
-        let Ok(Some(root)) = store::locate() else {
+        self.notices_for(&crate::root_resolve::StoreContext::default(), tool, quiet)
+    }
+
+    /// `notices` scoped to a per-call `StoreContext` (`project_root` / `allow_home_root`).
+    pub fn notices_for(
+        &mut self,
+        ctx: &crate::root_resolve::StoreContext,
+        tool: &dyn Fn(&str) -> Option<String>,
+        quiet: bool,
+    ) -> Vec<String> {
+        let Ok(Some(root)) = crate::root_resolve::locate_with(ctx) else {
             return Vec::new();
         };
         let Ok(found) = store::walk_notes(&root, "", true) else {

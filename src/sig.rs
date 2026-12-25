@@ -435,6 +435,43 @@ fn validate_namespace(namespace: &str) -> NoteResult<()> {
     Ok(())
 }
 
+/// Owned CLI unlock flags (`--sig`, `--signers`, `--namespace`) ready to
+/// borrow as a `sig::Unlock<'_>`.
+pub struct OwnedUnlock {
+    pub sig: PathBuf,
+    pub signers: Option<PathBuf>,
+    pub namespace: String,
+}
+
+impl OwnedUnlock {
+    pub fn as_ref(&self) -> Unlock<'_> {
+        Unlock {
+            sig: &self.sig,
+            signers: self.signers.as_deref(),
+            namespace: &self.namespace,
+        }
+    }
+}
+
+/// Validate CLI `--sig` / `--signers` / `--namespace` flags into an optional `OwnedUnlock`.
+pub fn parse_unlock(
+    sig: Option<String>,
+    signers: Option<String>,
+    namespace: Option<String>,
+) -> NoteResult<Option<OwnedUnlock>> {
+    match (sig, signers) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(NoteError::new("--signers requires --sig <file.sig>")),
+        (Some(sig), signers) => Ok(Some(OwnedUnlock {
+            sig: PathBuf::from(sig),
+            signers: signers.map(PathBuf::from),
+            namespace: namespace
+                .filter(|ns| !ns.trim().is_empty())
+                .unwrap_or_else(|| UNLOCK_NAMESPACE.to_string()),
+        })),
+    }
+}
+
 fn require_regular_file(path: &Path, label: &str) -> NoteResult<()> {
     let meta = fs::symlink_metadata(path)
         .map_err(|err| NoteError::new(format!("{label} {}: {err}", path.display())))?;
