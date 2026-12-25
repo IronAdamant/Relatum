@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Combined Suite #2 & Meta-Review #2 hardening (`C2-RT-11`, `C2-CB-1`, `MR2-S-16`, `Velum v0.3.6`):**
+  - Added Unicode 15.1.0 invisible-char `CleanView` secret redaction (`src/mcp_redact.rs`, `src/mcp_redact_pem.rs`, `src/mcp_redact_url.rs`) across `check`, `ready --json`, and MCP `relatum_get`/`relatum_ls`/`relatum_check` (covering ZWSP-split tokens, `\\u0040` URL creds, `<10`-byte short credentialed URLs, and truncated/malformed frontmatter PEM keys).
+  - Extracted primitive top-level `"id"` (`src/mcp_id.rs`) from oversized (`>4 MiB`) MCP JSON-RPC lines before returning `-32600` and rejected non-primitive `id` with `-32600` + `"id": null`.
+  - Verified embedded 12-file `src/velum/` subset (`stamp=3630277a...`) at `Velum v0.3.6` via `velum embed-check src/velum` (`190` tests).
 - **Embedded Velum `0.3.4` core subset (`src/velum/`):** Synced all 11 verbatim
   leaf modules from Velum `0.3.4` (recursive proportional compaction, automatic
   prompt-sentinel defanging in `fence_stored_data`, UTF-8-safe Windows sysroot
