@@ -411,7 +411,7 @@ fn write_pretty_into(out: &mut String, value: &Value, indent: usize) {
 }
 
 fn push_indent(out: &mut String, n: usize) {
-    out.extend(std::iter::repeat(' ').take(n));
+    out.extend(std::iter::repeat_n(' ', n));
 }
 
 fn push_string(out: &mut String, text: &str) {

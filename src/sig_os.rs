@@ -109,13 +109,31 @@ pub fn symlink_parent_reason(signers_path: &Path) -> Option<&'static str> {
     symlink_ancestor_reason_until(signers_path, stop_at.as_deref())
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_system_root_symlink(dir: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.file_type().is_symlink()
+        && meta.uid() == 0
+        && dir.to_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case("/tmp")
+                || s.eq_ignore_ascii_case("/var")
+                || s.eq_ignore_ascii_case("/etc")
+        })
+}
+
 /// Walk ancestor directories of `path` strictly below `stop_at` (using pure
 /// lexical path comparison — NEVER `fs::canonicalize` before checking
 /// symlinks/reparse points, so a symlink or junction targeting `stop_at` is
 /// always inspected and rejected).
 pub fn symlink_ancestor_reason_until(path: &Path, stop_at: Option<&Path>) -> Option<&'static str> {
     check_ancestors_with(path, stop_at, |dir| {
-        fs::symlink_metadata(dir).is_ok_and(|meta| is_symlink_or_reparse(&meta))
+        fs::symlink_metadata(dir).is_ok_and(|meta| {
+            #[cfg(target_os = "macos")]
+            if is_macos_system_root_symlink(dir, &meta) {
+                return false;
+            }
+            is_symlink_or_reparse(&meta)
+        })
     })
 }
 
@@ -158,11 +176,11 @@ fn lexical_components(path: &Path) -> Vec<String> {
             if s.is_empty() || s == "." {
                 return None;
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 Some(s.to_ascii_lowercase())
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 Some(s.into_owned())
             }
@@ -460,4 +478,49 @@ fn os_account_home_raw() -> Option<PathBuf> {
 #[cfg(not(any(windows, unix)))]
 fn os_account_home_raw() -> Option<PathBuf> {
     None
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn macos_root_symlinks_allowed_and_user_symlink_rejected() {
+        let base = PathBuf::from(format!("/tmp/relatum-sig-os-macos-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let signers = base.join("allowed_signers");
+        fs::write(&signers, "alice ssh-ed25519 AAAA\n").unwrap();
+
+        // /tmp -> private/tmp is a root-owned macOS system symlink and must not fail depth-1 check.
+        assert_eq!(symlink_ancestor_reason_until(&signers, None), None);
+
+        // A user-created symlink parent under /tmp must still be rejected.
+        let link_dir = base.join("link-parent");
+        symlink(&base, &link_dir).unwrap();
+        let via_link = link_dir.join("allowed_signers");
+        assert!(symlink_ancestor_reason_until(&via_link, None).is_some());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn macos_lexical_stop_folds_case_for_apfs() {
+        let home = Path::new("/Users/Alice");
+        let signers = Path::new("/users/alice/.config/sigillum/allowed_signers");
+        let mut visited = Vec::new();
+        let res = check_ancestors_with(signers, Some(home), |dir| {
+            visited.push(dir.to_path_buf());
+            false
+        });
+        assert_eq!(res, None);
+        assert_eq!(
+            visited,
+            vec![
+                PathBuf::from("/users/alice/.config/sigillum"),
+                PathBuf::from("/users/alice/.config"),
+            ]
+        );
+    }
 }
