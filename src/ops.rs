@@ -1188,6 +1188,15 @@ pub fn edit_note_with_policy(
     unlock: Option<&crate::sig::Unlock<'_>>,
     policy: &crate::sig::VerifyPolicy<'_>,
 ) -> NoteResult<Edited> {
+    if change.summary.as_deref().is_some_and(|s| s.contains('\0'))
+        || change.body.as_deref().is_some_and(|b| b.contains('\0'))
+        || change
+            .tags
+            .as_ref()
+            .is_some_and(|ts| ts.iter().any(|t| t.contains('\0')))
+    {
+        return Err(NoteError::new("note content must not contain NUL bytes"));
+    }
     let author = checked_author(author)?;
     let amends = change.amends.filter(|target| !target.trim().is_empty());
     if change.summary.is_none()

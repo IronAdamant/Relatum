@@ -488,6 +488,17 @@ fn is_md_name(name: &std::ffi::OsStr) -> bool {
 }
 
 pub fn create(root: &Path, note_id: &str, note: &Note) -> NoteResult<PathBuf> {
+    if note.body.contains('\0')
+        || note.fields.iter().any(|(k, v)| {
+            k.contains('\0')
+                || match v {
+                    MetaVal::Str(s) => s.contains('\0'),
+                    MetaVal::List(items) => items.iter().any(|s| s.contains('\0')),
+                }
+        })
+    {
+        return Err(NoteError::new("note content must not contain NUL bytes"));
+    }
     let (eff_root, path) = resolve_write_path(root, note_id)?;
     if let Some(why) = excluded_id(&eff_root, note_id) {
         return Err(NoteError::new(format!(

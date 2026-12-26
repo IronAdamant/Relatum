@@ -119,6 +119,12 @@ pub fn append_entry_with_policy(
     unlock: Option<&crate::sig::Unlock<'_>>,
     policy: &crate::sig::VerifyPolicy<'_>,
 ) -> NoteResult<Appended> {
+    if heading.contains('\0')
+        || body.contains('\0')
+        || summary.is_some_and(|s| s.contains('\0'))
+    {
+        return Err(NoteError::new("log content must not contain NUL bytes"));
+    }
     let heading = heading.trim().trim_start_matches('#').trim();
     if heading.is_empty() {
         return Err(NoteError::new(
